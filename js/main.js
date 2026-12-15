@@ -1,7 +1,7 @@
 /**
- * PodCut AI v1.2.0 — 100% Free Offline Neural/Spectral Speech AI Engine,
- * Auto-Gain Normalization, Mic Bleed Rejection (+7dB), Breath-Pause Cut Snapping,
- * Reaction Cutaways, Emotion-Weighted Highlight Markers & Premiere 25/26+ Razor Engine.
+ * PodCut AI v1.2.1 — 100% Free Offline Neural/Spectral Speech AI Engine
+ * with VAD Auto-Bypass Guard, +2.5dB Noise-Floor-Adjusted Studio Bleed Margin,
+ * Auto-Gain Normalization, Breath-Pause Cut Snapping & Premiere 25/26+ Razor Engine.
  */
 
 (function (global) {
@@ -38,6 +38,15 @@
     function computeFrameSpeechProbability(samples, count, sampleRate) {
         if (!samples || count < 16) return 0.0;
 
+        // First pass: find peak amplitude & normalize frame buffer to [-1.0, 1.0]
+        var maxAbs = 0.0;
+        for (var p = 0; p < count; p++) {
+            var a = samples[p] < 0 ? -samples[p] : samples[p];
+            if (a > maxAbs) maxAbs = a;
+        }
+        if (maxAbs < 0.0001) return 0.0;
+        var invScale = 1.0 / maxAbs;
+
         var dt = 1.0 / Math.max(8000, sampleRate || 16000);
         var rcHp = 1.0 / (2.0 * Math.PI * 300.0);
         var alphaHp = rcHp / (rcHp + dt);
@@ -46,17 +55,14 @@
 
         var totalEnergy = 0.0;
         var voiceEnergy = 0.0;
-        var maxAbs = 0.0;
         var zeroCrossings = 0;
 
-        var prevRaw = samples[0];
+        var prevRaw = samples[0] * invScale;
         var prevHp = 0.0;
         var prevLp = 0.0;
 
         for (var i = 0; i < count; i++) {
-            var x = samples[i];
-            var ax = x < 0 ? -x : x;
-            if (ax > maxAbs) maxAbs = ax;
+            var x = samples[i] * invScale;
             totalEnergy += x * x;
 
             if (i > 0 && ((x >= 0 && prevRaw < 0) || (x < 0 && prevRaw >= 0))) {
@@ -73,28 +79,27 @@
             prevLp = bp;
         }
 
-        var rms = Math.sqrt(totalEnergy / count);
-        if (rms < 0.0001) return 0.0;
+        var rmsNorm = Math.sqrt(totalEnergy / count);
+        if (rmsNorm < 0.0001) return 0.0;
 
         var voiceBandRatio = voiceEnergy / (totalEnergy + 1e-12);
         var zcr16k = (zeroCrossings / count) * ((sampleRate || 16000) / 16000.0);
-        var crestFactor = maxAbs / (rms + 1e-9);
+        var crestFactor = 1.0 / (rmsNorm + 1e-9);
 
         // Score voice-band concentration (300-3400Hz)
-        var bandScore = (voiceBandRatio - 0.36) * 5.2;
+        var bandScore = (voiceBandRatio - 0.32) * 5.2;
 
-        // Score human speech ZCR window (0.018 to 0.25 at 16kHz; rejects 60Hz hum <0.015 & rustling/noise >0.30)
+        // Score human speech ZCR window (0.016 to 0.28 at 16kHz; rejects 60Hz hum <0.015 & rustling/noise >0.30)
         var zcrScore = 0.0;
-        if (zcr16k < 0.016) {
-            zcrScore = -3.6; // Low-frequency AC hum / rumble
-        } else if (zcr16k > 0.28) {
-            zcrScore = -3.8 * Math.min(2.0, (zcr16k - 0.28) / 0.12 + 0.6); // High-freq hiss / paper rustling / white noise
+        if (zcr16k < 0.015) {
+            zcrScore = -3.6;
+        } else if (zcr16k > 0.29) {
+            zcrScore = -3.8 * Math.min(2.0, (zcr16k - 0.29) / 0.12 + 0.6);
         } else {
             zcrScore = 1.6;
         }
 
-        // Penalize extreme impulsive spikes (mic bumps, desk knocks, chair squeaks)
-        var crestPenalty = (crestFactor > 9.5) ? -2.2 : 0.4;
+        var crestPenalty = (crestFactor > 10.5) ? -2.0 : 0.4;
 
         var logit = bandScore + zcrScore + crestPenalty;
         var prob = 1.0 / (1.0 + Math.exp(-logit));
@@ -773,7 +778,7 @@
             openingWideSec: 4.0,
             overlapWideSec: 1.5,
             pauseWideSec: 2.2,
-            dominanceMarginDb: 7.0,
+            dominanceMarginDb: 2.5,
             minSpeechProb: MIN_SPEECH_PROB,
             enableReactionCutaways: true,
             reactionCutawayDuration: 2.5,
@@ -793,9 +798,57 @@
                 cuts: [],
                 segments: [],
                 highlights: [],
-                stats: { durationSec: 0, totalCuts: 0, totalSegments: 0, avgShotSec: 0, widePct: 0, reactionCutaways: 0 }
+                stats: { durationSec: 0, totalCuts: 0, totalSegments: 0, avgShotSec: 0, widePct: 0, reactionCutaways: 0, rejectedNoiseFrames: 0, vadBypassed: false }
             };
         }
+
+        // Compute per-speaker median noise floor & VAD auto-bypass safety guard
+        var noiseFloors = new Float32Array(numSpeakers);
+        var totalAboveThr = 0;
+        var totalVadPass = 0;
+        var diagnostics = [];
+
+        for (var sf = 0; sf < numSpeakers; sf++) {
+            var vals = [];
+            var spkAbove = 0;
+            var spkPass = 0;
+            var spkPeak = SILENCE_DB;
+            var spkBins = speakers[sf].bins;
+            var spkProbs = speakers[sf].speechProbBins;
+
+            for (var bi = 0; bi < numBins; bi++) {
+                var dbVal = spkBins[bi];
+                if (dbVal > spkPeak) spkPeak = dbVal;
+                if (dbVal > -90.0) vals.push(dbVal);
+                if (dbVal >= cfg.thresholdDb) {
+                    spkAbove++;
+                    var pr = spkProbs ? spkProbs[bi] : 0.85;
+                    if (pr >= cfg.minSpeechProb) spkPass++;
+                }
+            }
+            totalAboveThr += spkAbove;
+            totalVadPass += spkPass;
+
+            // Median/lower-quartile noise floor clamped to [-65, -34] dB
+            if (vals.length > 0) {
+                vals.sort(function (a, b) { return a - b; });
+                var floorVal = vals[Math.floor(vals.length * 0.25)];
+                noiseFloors[sf] = Math.max(-65.0, Math.min(-34.0, floorVal));
+            } else {
+                noiseFloors[sf] = -60.0;
+            }
+
+            diagnostics.push({
+                name: speakers[sf].name,
+                peakDb: Math.round(spkPeak * 10) / 10,
+                activePct: Math.round((spkAbove / Math.max(1, numBins)) * 100),
+                speechPassPct: spkAbove > 0 ? Math.round((spkPass / spkAbove) * 100) : 0,
+                noiseFloorDb: Math.round(noiseFloors[sf] * 10) / 10
+            });
+        }
+
+        // VAD Auto-Bypass Guard: if VAD rejects > 85% of above-threshold frames, bypass VAD gate
+        var vadBypassed = (totalAboveThr > 0 && (totalVadPass / totalAboveThr) < 0.15);
 
         // Precompute combined max-dB energy envelope for +/-300ms breath-pause cut snapping
         var combinedDb = new Float32Array(numBins);
@@ -870,15 +923,15 @@
             var rawActiveCount = 0;
             var activeCount = 0;
             var bestSpeaker = -1;
-            var bestDb = SILENCE_DB;
-            var secondDb = SILENCE_DB;
+            var bestAdjDb = -999.0;
+            var secondAdjDb = -999.0;
             var rawFlags = [];
 
             for (var k = 0; k < numSpeakers; k++) {
                 var d = speakers[k].bins[i];
                 var spProb = speakers[k].speechProbBins ? speakers[k].speechProbBins[i] : 0.85;
                 var aboveDb = d >= cfg.thresholdDb;
-                var raw = aboveDb && (spProb >= cfg.minSpeechProb);
+                var raw = aboveDb && (vadBypassed || (spProb >= cfg.minSpeechProb));
                 if (aboveDb && !raw) {
                     rejectedNoiseFrames++;
                 }
@@ -893,12 +946,13 @@
                 var isActive = raw || hang[k] > 0;
                 if (isActive) {
                     activeCount++;
-                    if (d > bestDb) {
-                        secondDb = bestDb;
-                        bestDb = d;
+                    var adjDb = d - noiseFloors[k];
+                    if (adjDb > bestAdjDb) {
+                        secondAdjDb = bestAdjDb;
+                        bestAdjDb = adjDb;
                         bestSpeaker = k;
-                    } else if (d > secondDb) {
-                        secondDb = d;
+                    } else if (adjDb > secondAdjDb) {
+                        secondAdjDb = adjDb;
                     }
                 }
             }
@@ -910,10 +964,10 @@
                 currentSpeakerSilentStreak = 0.0;
             }
 
-            // Mic Bleed / Spill Rejection (+7.0 dB dominance margin):
-            // Two or more speakers above threshold within 7.0 dB -> crosstalk / spill -> Wide Shot
-            var withinBleedMargin = (rawActiveCount >= 2) && ((bestDb - secondDb) < cfg.dominanceMarginDb);
-            if (withinBleedMargin || rawActiveCount >= 2) {
+            // Realistic Studio Bleed Dominance (+2.5 dB noise-floor-adjusted margin):
+            // Only treat as crosstalk/laughter when 2+ mics are within 2.5 dB of each other!
+            var isTrueCrosstalk = (rawActiveCount >= 2) && ((bestAdjDb - secondAdjDb) < cfg.dominanceMarginDb);
+            if (isTrueCrosstalk) {
                 overlapStreak += BIN_SEC;
             } else {
                 overlapStreak = 0.0;
@@ -926,7 +980,7 @@
             }
 
             var dominantSpeaker = -1;
-            if (bestSpeaker >= 0 && (activeCount === 1 || (bestDb - secondDb) >= cfg.dominanceMarginDb)) {
+            if (bestSpeaker >= 0 && (activeCount === 1 || (bestAdjDb - secondAdjDb) >= cfg.dominanceMarginDb)) {
                 dominantSpeaker = bestSpeaker;
             }
 
@@ -1088,7 +1142,9 @@
                 avgShotSec: Math.round(avgShotSec * 10) / 10,
                 widePct: Math.round((wideDur / safeTotalDur) * 100),
                 reactionCutaways: reactionCutawaysCount,
-                rejectedNoiseFrames: rejectedNoiseFrames
+                rejectedNoiseFrames: rejectedNoiseFrames,
+                vadBypassed: vadBypassed,
+                diagnostics: diagnostics
             }
         };
     }
@@ -1175,7 +1231,7 @@
     var cachedSeqId = '';
     var lastPlan = null;
     var isBusy = false;
-    var localVersionMeta = { version: '1.2.0', manifestUrl: DEFAULT_MANIFEST_URL };
+    var localVersionMeta = { version: '1.2.1', manifestUrl: DEFAULT_MANIFEST_URL };
     var pendingRemoteUpdate = null;
 
     var DEFAULT_SETTINGS = {
@@ -1360,7 +1416,7 @@
             openingWideSec: 4.0,
             overlapWideSec: 1.5,
             pauseWideSec: 2.2,
-            dominanceMarginDb: 7.0,
+            dominanceMarginDb: 2.5,
             enableReactionCutaways: chkReact ? chkReact.checked : true,
             enableHighlightMarkers: chkHi ? chkHi.checked : true
         };
@@ -1865,6 +1921,20 @@
         setProgress(86, 'Computing ' + (settings.speakers.length + 1) + '-camera Offline AI pacing...');
         lastPlan = computeMultiSpeakerCuts(speakerObjs, wideObj, getUiConfig());
         updateStatsDisplay(lastPlan);
+
+        // Log detailed per-speaker audio diagnostics
+        if (lastPlan.stats.diagnostics && lastPlan.stats.diagnostics.length > 0) {
+            var diagParts = lastPlan.stats.diagnostics.map(function (d, idx) {
+                var aTrackNum = settings.speakers[idx] ? (settings.speakers[idx].audioIndex + 1) : (idx + 1);
+                return d.name + ' (A' + aTrackNum + '): peak ' + d.peakDb.toFixed(1) +
+                    ' dB, active frames ' + d.activePct + '%, speech pass ' + d.speechPassPct + '%';
+            });
+            logStatus('[Audio Diag] ' + diagParts.join(' | '), 'info');
+        }
+
+        if (lastPlan.stats.vadBypassed) {
+            logStatus('[AI VAD] Auto-bypassed (using normalized RMS loudness)', 'warn');
+        }
 
         logStatus(
             'AI Analysis complete: ' + lastPlan.stats.totalCuts + ' cuts | Avg shot ' +
