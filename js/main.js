@@ -1,6 +1,6 @@
 /**
- * PodCut AI v1.0.1 — Multi-Speaker (2-8 Cameras) Audio Analyzer,
- * Broadcast Interview Pacing Engine, V1-V8 Dynamic Mapping & GitHub OTA Updater.
+ * PodCut AI v1.0.3 — Multi-Speaker (1-8 Cameras) Audio Analyzer with Auto-Gain,
+ * Robust FFmpeg Discovery, Broadcast Pacing Engine & GitHub OTA Updater.
  */
 
 (function (global) {
@@ -197,16 +197,86 @@
         }
     }
 
-    function analyzeClipWithFfmpeg(filePath, clip, timelineBins) {
+    var resolvedFfmpegBinary = null;
+    var ffmpegSearchAttempted = false;
+
+    function resolveFfmpegPath(hostAppPath) {
+        if (ffmpegSearchAttempted && resolvedFfmpegBinary) {
+            return resolvedFfmpegBinary;
+        }
+        ffmpegSearchAttempted = true;
+        if (!isNode || !fs || !path) return 'ffmpeg';
+
+        var candidates = [];
+
+        // 1. Check system PATH via where/which
+        if (childProcess) {
+            try {
+                var finder = process.platform === 'win32' ? 'where' : 'which';
+                var res = childProcess.spawnSync(finder, ['ffmpeg'], { encoding: 'utf8', windowsHide: true, timeout: 3000 });
+                if (res && res.status === 0 && res.stdout) {
+                    var lines = res.stdout.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+                    if (lines.length > 0 && fs.existsSync(lines[0])) {
+                        resolvedFfmpegBinary = lines[0];
+                        return resolvedFfmpegBinary;
+                    }
+                }
+            } catch (e) {}
+        }
+
+        // 2. Common Windows & macOS installation locations
+        if (process.platform === 'win32') {
+            var localAppData = process.env.LOCALAPPDATA || '';
+            var userProfile = process.env.USERPROFILE || '';
+            candidates.push(
+                'C:\\ffmpeg\\bin\\ffmpeg.exe',
+                path.join(localAppData, 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
+                path.join(userProfile, 'scoop', 'shims', 'ffmpeg.exe'),
+                'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
+                'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
+                'C:\\Program Files (x86)\\ffmpeg\\bin\\ffmpeg.exe'
+            );
+            if (hostAppPath) {
+                var hostDir = fs.existsSync(hostAppPath) && fs.statSync(hostAppPath).isDirectory()
+                    ? hostAppPath
+                    : path.dirname(hostAppPath);
+                candidates.push(
+                    path.join(hostDir, 'ffmpeg.exe'),
+                    path.join(path.dirname(hostDir), 'ffmpeg.exe')
+                );
+            }
+        } else {
+            candidates.push(
+                '/opt/homebrew/bin/ffmpeg',
+                '/usr/local/bin/ffmpeg',
+                '/usr/bin/ffmpeg'
+            );
+        }
+
+        for (var i = 0; i < candidates.length; i++) {
+            try {
+                if (candidates[i] && fs.existsSync(candidates[i])) {
+                    resolvedFfmpegBinary = candidates[i];
+                    return resolvedFfmpegBinary;
+                }
+            } catch (err) {}
+        }
+
+        resolvedFfmpegBinary = 'ffmpeg';
+        return resolvedFfmpegBinary;
+    }
+
+    function analyzeClipWithFfmpeg(filePath, clip, timelineBins, ffmpegBin) {
         return new Promise(function (resolve, reject) {
             if (!childProcess) {
                 reject(new Error('Node child_process unavailable'));
                 return;
             }
 
-            var sampleRate = 8000;
-            var samplesPerBin = Math.round(sampleRate * BIN_SEC);
-            var bytesPerBin = samplesPerBin * 2;
+            var binPath = ffmpegBin || resolveFfmpegPath();
+            var sampleRate = 16000;
+            var samplesPerBin = Math.round(sampleRate * BIN_SEC); // 1600 float32 samples per 100ms
+            var bytesPerBin = samplesPerBin * 4; // 32-bit float LE
             var clipDurSec = Math.max(0.1, clip.endSec - clip.startSec);
 
             var args = [
@@ -217,11 +287,11 @@
                 '-vn',
                 '-ac', '1',
                 '-ar', String(sampleRate),
-                '-f', 's16le',
+                '-f', 'f32le',
                 'pipe:1'
             ];
 
-            var proc = childProcess.spawn('ffmpeg', args, { windowsHide: true });
+            var proc = childProcess.spawn(binPath, args, { windowsHide: true });
             var leftover = Buffer.alloc(0);
             var localBinIdx = 0;
             var stderrText = '';
@@ -233,7 +303,7 @@
                 while (pos + bytesPerBin <= buf.length) {
                     var sumSq = 0;
                     for (var s = 0; s < samplesPerBin; s++) {
-                        var sample = buf.readInt16LE(pos + (s * 2)) / 32768.0;
+                        var sample = buf.readFloatLE(pos + (s * 4));
                         sumSq += sample * sample;
                     }
                     var db = rmsToDb(Math.sqrt(sumSq / samplesPerBin));
@@ -252,10 +322,13 @@
             });
 
             proc.stderr.on('data', function (d) { stderrText += d.toString(); });
-            proc.on('error', reject);
+            proc.on('error', function (err) {
+                reject(new Error('FFmpeg spawn failed (' + binPath + '): ' + err.message));
+            });
             proc.on('close', function (code) {
-                if (code === 0 || localBinIdx > 0) resolve(true);
-                else reject(new Error('ffmpeg exited with code ' + code + ': ' + stderrText.trim()));
+                if (code === 0 && localBinIdx > 0) resolve(true);
+                else if (localBinIdx > 0) resolve(true);
+                else reject(new Error('FFmpeg (' + binPath + ') exit ' + code + ': ' + (stderrText.trim() || 'no audio samples decoded')));
             });
         });
     }
@@ -315,13 +388,51 @@
         }
     }
 
-    async function analyzeAudioTrack(trackInfo, durationSec, onProgress) {
+    /**
+     * Peak-Relative Auto-Gain Normalization:
+     * Computes 95th-percentile peak dB; if quieter than -18 dB, boosts track envelope
+     * by up to +38 dB toward -16 dB so quiet MP4/MOV camera mics trigger cleanly.
+     */
+    function normalizeTrackAutoGain(bins) {
+        var activeVals = [];
+        for (var i = 0; i < bins.length; i++) {
+            if (bins[i] > -90.0) {
+                activeVals.push(bins[i]);
+            }
+        }
+        if (activeVals.length === 0) {
+            return { bins: bins, peak95Db: SILENCE_DB, gainBoostDb: 0.0, hasAudio: false };
+        }
+
+        activeVals.sort(function (a, b) { return a - b; });
+        var idx95 = Math.min(activeVals.length - 1, Math.floor(activeVals.length * 0.95));
+        var peak95Db = activeVals[idx95];
+        var gainBoostDb = 0.0;
+
+        if (peak95Db < -18.0) {
+            gainBoostDb = Math.min(38.0, -16.0 - peak95Db);
+            for (var j = 0; j < bins.length; j++) {
+                if (bins[j] > SILENCE_DB + 0.5) {
+                    bins[j] = Math.min(0.0, bins[j] + gainBoostDb);
+                }
+            }
+        }
+
+        return {
+            bins: bins,
+            peak95Db: Math.round(peak95Db * 10) / 10,
+            gainBoostDb: Math.round(gainBoostDb * 10) / 10,
+            hasAudio: true
+        };
+    }
+
+    async function analyzeAudioTrack(trackInfo, durationSec, onProgress, ffmpegBin) {
         var numBins = Math.max(1, Math.ceil(durationSec / BIN_SEC));
         var timelineBins = new Float32Array(numBins);
         timelineBins.fill(SILENCE_DB);
 
         if (!trackInfo || !trackInfo.clips || trackInfo.clips.length === 0) {
-            return { bins: timelineBins, clipsAnalyzed: 0, warnings: ['Track has no audio clips.'] };
+            return { bins: timelineBins, clipsAnalyzed: 0, warnings: ['Track has no audio clips.'], peak95Db: SILENCE_DB, gainBoostDb: 0 };
         }
 
         var warnings = [];
@@ -337,31 +448,37 @@
             }
 
             if (!clip.mediaPath || !fs || !fs.existsSync(clip.mediaPath)) {
-                warnings.push('Media file not found on disk for "' + clip.name + '"');
+                warnings.push('Media file missing on disk: "' + (clip.mediaPath || clip.name) + '"');
                 continue;
             }
 
             var ext = path.extname(clip.mediaPath).toLowerCase();
             var handled = false;
+            var lastErrMsg = '';
 
             if (ext === '.wav' || ext === '.wave') {
                 try {
                     handled = analyzeWavClipStreaming(clip.mediaPath, clip, timelineBins);
                 } catch (wavErr) {
+                    lastErrMsg = wavErr.message;
                     handled = false;
                 }
             }
 
             if (!handled) {
                 try {
-                    await analyzeClipWithFfmpeg(clip.mediaPath, clip, timelineBins);
+                    await analyzeClipWithFfmpeg(clip.mediaPath, clip, timelineBins, ffmpegBin);
                     handled = true;
                 } catch (ffErr) {
+                    lastErrMsg = ffErr.message;
                     try {
                         await analyzeClipWithWebAudio(clip.mediaPath, clip, timelineBins);
                         handled = true;
                     } catch (waErr) {
-                        warnings.push('Could not decode "' + clip.name + '" (' + ext + '). Install ffmpeg or use WAV.');
+                        warnings.push(
+                            'Decode failed for "' + clip.mediaPath + '": ' +
+                            lastErrMsg + ' | WebAudio: ' + waErr.message
+                        );
                     }
                 }
             }
@@ -371,7 +488,15 @@
             }
         }
 
-        return { bins: timelineBins, clipsAnalyzed: clipsAnalyzed, warnings: warnings };
+        var norm = normalizeTrackAutoGain(timelineBins);
+        return {
+            bins: norm.bins,
+            clipsAnalyzed: clipsAnalyzed,
+            warnings: warnings,
+            peak95Db: norm.peak95Db,
+            gainBoostDb: norm.gainBoostDb,
+            hasAudio: norm.hasAudio
+        };
     }
 
     /* ========================================================================
@@ -550,15 +675,16 @@
 
             var timeSinceLastCut = t - lastCutTime;
             var holdSatisfied = timeSinceLastCut >= cfg.minHoldSec;
+            var effectivePauseWideSec = (numSpeakers === 1) ? 1.8 : cfg.pauseWideSec;
 
-            // Rule 5: Crosstalk / Laughter (2+ speakers > 1.5s) or All-Silent Pause (> 2.2s) -> Wide Shot
+            // Rule 5: Crosstalk / Laughter (2+ speakers > 1.5s) or All-Silent Pause (> 2.2s, or >= 1.8s in 1-speaker mode) -> Wide Shot
             if (currentRole !== -1 && holdSatisfied) {
                 if (overlapStreak > cfg.overlapWideSec) {
                     recordCut(t, -1, 'Laughter / Crosstalk Wide');
                     continue;
                 }
-                if (pauseStreak > cfg.pauseWideSec) {
-                    recordCut(t, -1, 'Dramatic Pause Wide');
+                if (pauseStreak >= effectivePauseWideSec) {
+                    recordCut(t, -1, numSpeakers === 1 ? 'Speaker Silence -> Wide' : 'Dramatic Pause Wide');
                     continue;
                 }
             }
@@ -680,6 +806,8 @@
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
             computeMultiSpeakerCuts: computeMultiSpeakerCuts,
+            normalizeTrackAutoGain: normalizeTrackAutoGain,
+            resolveFfmpegPath: resolveFfmpegPath,
             isNewerVersion: isNewerVersion,
             rmsToDb: rmsToDb,
             BIN_SEC: BIN_SEC
@@ -700,7 +828,7 @@
     var cachedSeqId = '';
     var lastPlan = null;
     var isBusy = false;
-    var localVersionMeta = { version: '1.0.2', manifestUrl: DEFAULT_MANIFEST_URL };
+    var localVersionMeta = { version: '1.0.3', manifestUrl: DEFAULT_MANIFEST_URL };
     var pendingRemoteUpdate = null;
 
     var DEFAULT_SETTINGS = {
@@ -730,7 +858,7 @@
             if (!raw) return JSON.parse(JSON.stringify(DEFAULT_SETTINGS));
             var parsed = JSON.parse(raw);
             var merged = Object.assign(JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), parsed);
-            if (!Array.isArray(merged.speakers) || merged.speakers.length < 2) {
+            if (!Array.isArray(merged.speakers) || merged.speakers.length < 1) {
                 merged.speakers = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.speakers));
             }
             if (!merged.wideCamera || typeof merged.wideCamera !== 'object') {
@@ -985,7 +1113,7 @@
             });
             top.appendChild(titleInput);
 
-            if (settings.speakers.length > 2 && idx >= 2) {
+            if (settings.speakers.length > 1) {
                 var rmBtn = document.createElement('button');
                 rmBtn.className = 'btn-remove-cam';
                 rmBtn.innerHTML = '&times;';
@@ -1314,6 +1442,9 @@
             }
         });
 
+        var hostAppPath = csInterface ? csInterface.getSystemPath(SystemPath.HOST_APPLICATION) : '';
+        var ffmpegBin = resolveFfmpegPath(hostAppPath);
+
         for (var u = 0; u < uniqueAudioIndices.length; u++) {
             var aIdx = uniqueAudioIndices[u];
             var trackInfo = activeSeqInfo.audioTracks[aIdx];
@@ -1325,7 +1456,18 @@
 
             var res = await analyzeAudioTrack(trackInfo, activeSeqInfo.durationSec, function (p, msg) {
                 setProgress(basePct + Math.round(p * spanPct), msg);
-            });
+            }, ffmpegBin);
+
+            if (res.hasAudio) {
+                if (res.gainBoostDb > 0) {
+                    logStatus('[Auto-Gain] A' + (aIdx + 1) + ' raw peak ' + res.peak95Db.toFixed(1) + ' dB -> normalized +' + res.gainBoostDb.toFixed(1) + ' dB', 'success');
+                } else {
+                    logStatus('[Audio] A' + (aIdx + 1) + ' peak ' + res.peak95Db.toFixed(1) + ' dB (no boost needed)', 'info');
+                }
+            } else {
+                logStatus('[Audio] A' + (aIdx + 1) + ' decoded as silence (check clip path / ffmpeg: ' + ffmpegBin + ')', 'warn');
+            }
+
             res.warnings.forEach(function (w) { logStatus(w, 'warn'); });
             cachedAudioBins[aIdx] = res.bins;
         }
@@ -1418,12 +1560,20 @@
             }
 
             setProgress(100, 'Done! Applied ' + result.razorsApplied + ' cuts.');
-            var switchInfo = result.switchMethod ? (' via ' + result.switchMethod) : '';
-            logStatus(
-                'Success! Razors: ' + result.razorsApplied +
-                ' | Segments: ' + result.segmentsUpdated + switchInfo + '. Press Ctrl+Z to undo.',
-                'success'
-            );
+            if (mode === 'nested_multicam') {
+                var methodLabel = result.switchMethod || 'markers/fallback';
+                logStatus(
+                    'Angles switched: ' + (result.directSwitchCount || 0) + '/' + result.segmentsUpdated +
+                    ' (method: ' + methodLabel + ') | Razors: ' + result.razorsApplied + '. Press Ctrl+Z to undo.',
+                    (result.directSwitchCount > 0) ? 'success' : 'warn'
+                );
+            } else {
+                logStatus(
+                    'Success! Razors: ' + result.razorsApplied +
+                    ' | Segments: ' + result.segmentsUpdated + '. Press Ctrl+Z to undo.',
+                    'success'
+                );
+            }
         } catch (err) {
             logStatus('Error: ' + err.message, 'error');
             setProgress(0, 'Idle');
