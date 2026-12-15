@@ -1,6 +1,6 @@
 {
   "name": "podcut-ai-extension",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "PodCut AI — 100% Free Offline Neural/Spectral AI multi-cam interview auto-cutting CEP extension for Adobe Premiere.",
   "main": "js/main.js",
   "private": true,
