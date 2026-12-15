@@ -1,7 +1,7 @@
 {
-  "version": "1.0.3",
+  "version": "1.1.0",
   "releaseDate": "2026-12-15",
-  "notes": "Auto-Gain normalization for quiet MP4/MOV camera audio, robust FFmpeg path discovery, 1-speaker mode, and hardened Nested Multi-Cam angle switching.",
+  "notes": "Bulletproof QE Ticks + native Add Edit razor splitting for Premiere 25/26+, Pacing Presets, +7dB Mic Bleed Rejection, Breath-Pause Cut Snapping, Reaction Cutaways, and Highlight Sequence Markers.",
   "downloadUrl": "https://sandaruwan2.gumroad.com/l/podcut-ai",
   "manifestUrl": "https://raw.githubusercontent.com/mpsjayathilaka/podcut-ai/main/version.json",
   "files": [
