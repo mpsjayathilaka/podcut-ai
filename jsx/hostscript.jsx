@@ -314,23 +314,221 @@ function getSequenceInfo() {
  * Public API: applyMultiCamCuts(cutListJSON, optionsOrMode)
  * ============================================================================ */
 
-function podcut_razorTrackAtCuts(seq, qeTrack, cutList, durationSec, fps) {
-    var razorsApplied = 0;
-    var i, tSec, tc;
-    for (i = 0; i < cutList.length; i++) {
-        tSec = Number(cutList[i].timeSec);
-        if (tSec <= 0.05 || tSec >= durationSec - 0.05) {
-            continue;
-        }
-        tc = podcut_secondsToTimecode(seq, tSec, fps);
-        try {
-            qeTrack.razor(tc);
-            razorsApplied++;
-        } catch (rzErr) {
-            // Skip duplicate or out-of-range razor points
+function podcut_containsInt(arr, val) {
+    var i;
+    for (i = 0; i < arr.length; i++) {
+        if (arr[i] === val) {
+            return true;
         }
     }
-    return razorsApplied;
+    return false;
+}
+
+function splitTrackAtCutPoints(seq, qeSeq, targetTrackIndices, cutPointsSec, durationSec, fps) {
+    var firstIdx = targetTrackIndices[0];
+    var clipsBefore = seq.videoTracks[firstIdx].clips.numItems;
+
+    // Collect valid interior cut timestamps
+    var validCuts = [];
+    var i, tSec;
+    for (i = 0; i < cutPointsSec.length; i++) {
+        tSec = Number(cutPointsSec[i]);
+        if (tSec > 0.05 && tSec < durationSec - 0.05) {
+            validCuts.push(tSec);
+        }
+    }
+
+    if (validCuts.length === 0) {
+        return {
+            clipsBefore: clipsBefore,
+            clipsAfter: clipsBefore,
+            razorsApplied: 0,
+            splitMethod: 'None (0 cuts)'
+        };
+    }
+
+    // Method A: QE Ticks Razor (exact ticks string per target track)
+    var tPos, trkIdx, qeTrack, ticksStr;
+    var razorsA = 0;
+    for (tPos = 0; tPos < targetTrackIndices.length; tPos++) {
+        trkIdx = targetTrackIndices[tPos];
+        qeTrack = qeSeq.getVideoTrackAt(trkIdx);
+        if (!qeTrack) continue;
+        for (i = 0; i < validCuts.length; i++) {
+            ticksStr = String(Math.round(validCuts[i] * PODCUT_TICKS_PER_SECOND));
+            try {
+                qeTrack.razor(ticksStr);
+                razorsA++;
+            } catch (eA) {}
+        }
+    }
+
+    var clipsAfterA = seq.videoTracks[firstIdx].clips.numItems;
+    if (clipsAfterA > clipsBefore) {
+        return {
+            clipsBefore: clipsBefore,
+            clipsAfter: clipsAfterA,
+            razorsApplied: razorsA,
+            splitMethod: 'QE Ticks'
+        };
+    }
+
+    // Method B: Native Premiere "Add Edit" Command Fallback (targets ONLY selected video tracks, never audio)
+    var savedVideoTargets = [];
+    var savedAudioTargets = [];
+    var vIdx, aIdx;
+
+    for (vIdx = 0; vIdx < seq.videoTracks.numTracks; vIdx++) {
+        try {
+            savedVideoTargets.push(Boolean(seq.videoTracks[vIdx].isTargeted()));
+        } catch (svErr) {
+            savedVideoTargets.push(false);
+        }
+        try {
+            seq.videoTracks[vIdx].setTargeted(podcut_containsInt(targetTrackIndices, vIdx), true);
+        } catch (tvErr) {}
+    }
+
+    for (aIdx = 0; aIdx < seq.audioTracks.numTracks; aIdx++) {
+        try {
+            savedAudioTargets.push(Boolean(seq.audioTracks[aIdx].isTargeted()));
+        } catch (saErr) {
+            savedAudioTargets.push(false);
+        }
+        try {
+            seq.audioTracks[aIdx].setTargeted(false, true);
+        } catch (taErr) {}
+    }
+
+    podcut_deselectAllClips(seq);
+
+    var addEditCmdId = 24628;
+    try {
+        if (app && typeof app.findMenuCommandId === 'function') {
+            var foundId = app.findMenuCommandId('Add Edit');
+            if (foundId && foundId > 0) {
+                addEditCmdId = foundId;
+            }
+        }
+    } catch (cmdErr) {}
+
+    var methodUsed = 'Add Edit';
+    var razorsB = 0;
+    var tcStr;
+
+    for (i = 0; i < validCuts.length; i++) {
+        ticksStr = String(Math.round(validCuts[i] * PODCUT_TICKS_PER_SECOND));
+        try {
+            if (typeof seq.setPlayerPosition === 'function') {
+                seq.setPlayerPosition(ticksStr);
+            }
+        } catch (posErr) {}
+
+        var didCut = false;
+        try {
+            if (app && typeof app.executeCommand === 'function') {
+                app.executeCommand(addEditCmdId);
+                didCut = true;
+                razorsB++;
+            }
+        } catch (execErr) {}
+
+        if (!didCut) {
+            try {
+                if (qeSeq && typeof qeSeq.razor === 'function') {
+                    qeSeq.razor(ticksStr);
+                    didCut = true;
+                    methodUsed = 'QE Seq Razor';
+                    razorsB++;
+                }
+            } catch (qsrErr) {}
+        }
+
+        if (!didCut) {
+            tcStr = podcut_secondsToTimecode(seq, validCuts[i], fps);
+            for (tPos = 0; tPos < targetTrackIndices.length; tPos++) {
+                qeTrack = qeSeq.getVideoTrackAt(targetTrackIndices[tPos]);
+                if (qeTrack) {
+                    try {
+                        qeTrack.razor(tcStr);
+                        methodUsed = 'QE Timecode';
+                        razorsB++;
+                    } catch (tcErr) {}
+                }
+            }
+        }
+    }
+
+    // Restore original video & audio track targeting and CTI
+    for (vIdx = 0; vIdx < seq.videoTracks.numTracks; vIdx++) {
+        try {
+            seq.videoTracks[vIdx].setTargeted(savedVideoTargets[vIdx], true);
+        } catch (rvErr) {}
+    }
+    for (aIdx = 0; aIdx < seq.audioTracks.numTracks; aIdx++) {
+        try {
+            seq.audioTracks[aIdx].setTargeted(savedAudioTargets[aIdx], true);
+        } catch (raErr) {}
+    }
+    try {
+        if (typeof seq.setPlayerPosition === 'function') {
+            seq.setPlayerPosition('0');
+        }
+    } catch (rposErr) {}
+
+    var clipsAfterB = seq.videoTracks[firstIdx].clips.numItems;
+    return {
+        clipsBefore: clipsBefore,
+        clipsAfter: clipsAfterB,
+        razorsApplied: razorsB,
+        splitMethod: methodUsed
+    };
+}
+
+function createHighlightMarkers(markersJSON) {
+    try {
+        if (!app || !app.project || !app.project.activeSequence) {
+            return podcut_stringify({ ok: false, error: 'No active sequence open in Premiere.' });
+        }
+        var items = podcut_parseJSON(markersJSON);
+        if (!items || !(items instanceof Array)) {
+            return podcut_stringify({ ok: false, error: 'Invalid markers payload.' });
+        }
+
+        var seq = app.project.activeSequence;
+        var markers = seq.markers;
+        if (!markers || typeof markers.createMarker !== 'function') {
+            return podcut_stringify({ ok: false, error: 'Sequence markers API unavailable.' });
+        }
+
+        var created = 0;
+        var i, item, m;
+        for (i = 0; i < items.length; i++) {
+            item = items[i];
+            if (!item || item.startSec === undefined) continue;
+            try {
+                m = markers.createMarker(Number(item.startSec));
+                if (m) {
+                    m.name = item.name ? String(item.name) : ('PodCut Highlight #' + (i + 1));
+                    m.comments = item.comments ? String(item.comments) : 'High-energy highlight moment';
+                    if (item.endSec !== undefined && Number(item.endSec) > Number(item.startSec)) {
+                        try {
+                            m.end = Number(item.endSec);
+                        } catch (endErr) {}
+                    }
+                    if (typeof m.setColorByIndex === 'function') {
+                        // 0=Green, 3=Orange
+                        m.setColorByIndex(item.colorIndex !== undefined ? parseInt(item.colorIndex, 10) : (i % 2 === 0 ? 0 : 3));
+                    }
+                    created++;
+                }
+            } catch (mErr) {}
+        }
+
+        return podcut_stringify({ ok: true, count: created });
+    } catch (err) {
+        return podcut_stringify({ ok: false, error: 'createHighlightMarkers error: ' + String(err) });
+    }
 }
 
 function podcut_deselectAllClips(seq) {
@@ -519,6 +717,11 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
         var warnings = [];
         var razorsApplied = 0;
         var segmentsUpdated = 0;
+        var cutPointsSec = [];
+        var cpIdx;
+        for (cpIdx = 0; cpIdx < cutList.length; cpIdx++) {
+            cutPointsSec.push(Number(cutList[cpIdx].timeSec));
+        }
 
         if (mode === 'nested_multicam') {
             var vIdx = opts.targetVideoTrackIndex;
@@ -555,8 +758,8 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                 }
             } catch (chkErr) {}
 
-            var qeTargetTrack = qeSeq.getVideoTrackAt(vIdx);
-            razorsApplied = podcut_razorTrackAtCuts(seq, qeTargetTrack, cutList, durationSec, fps);
+            var splitResA = splitTrackAtCutPoints(seq, qeSeq, [vIdx], cutPointsSec, durationSec, fps);
+            razorsApplied = splitResA.razorsApplied;
 
             var domTrack = seq.videoTracks[vIdx];
             var qeTrackFresh = qeSeq.getVideoTrackAt(vIdx);
@@ -624,6 +827,9 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                 mode: mode,
                 targetVideoTrack: 'V' + (vIdx + 1),
                 cutsRequested: cutList.length,
+                clipsBefore: splitResA.clipsBefore,
+                clipsAfter: splitResA.clipsAfter,
+                splitMethod: splitResA.splitMethod,
                 razorsApplied: razorsApplied,
                 segmentsUpdated: segmentsUpdated,
                 directSwitchCount: directSwitchCount,
@@ -649,20 +855,14 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
             if (validTracks.length < 2) {
                 return podcut_stringify({
                     ok: false,
-                    error: 'Stacked Video Tracks mode requires at least 2 valid mapped video tracks.'
+                    error: 'Stacked Tracks mode requires at least 2 valid mapped video tracks.'
                 });
             }
 
-            var tPos, qeTrack;
-            for (tPos = 0; tPos < validTracks.length; tPos++) {
-                trkIdx = validTracks[tPos];
-                qeTrack = qeSeq.getVideoTrackAt(trkIdx);
-                if (qeTrack) {
-                    razorsApplied += podcut_razorTrackAtCuts(seq, qeTrack, cutList, durationSec, fps);
-                }
-            }
+            var splitResB = splitTrackAtCutPoints(seq, qeSeq, validTracks, cutPointsSec, durationSec, fps);
+            razorsApplied = splitResB.razorsApplied;
 
-            var vTrack, clipCount, iClip, segClip, mid, actCut, activeTrackIdx;
+            var tPos, vTrack, clipCount, iClip, segClip, mid, actCut, activeTrackIdx;
             for (tPos = 0; tPos < validTracks.length; tPos++) {
                 trkIdx = validTracks[tPos];
                 vTrack = seq.videoTracks[trkIdx];
@@ -688,6 +888,9 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                 ok: true,
                 mode: mode,
                 cutsRequested: cutList.length,
+                clipsBefore: splitResB.clipsBefore,
+                clipsAfter: splitResB.clipsAfter,
+                splitMethod: splitResB.splitMethod,
                 razorsApplied: razorsApplied,
                 segmentsUpdated: segmentsUpdated,
                 tracksProcessed: validTracks.length,
