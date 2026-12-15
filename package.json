@@ -1,0 +1,22 @@
+{
+  "name": "podcut-ai-extension",
+  "version": "1.0.1",
+  "description": "PodCut AI — Broadcast-grade multi-cam interview auto-cutting CEP extension for Adobe Premiere.",
+  "main": "js/main.js",
+  "private": true,
+  "keywords": [
+    "adobe",
+    "premiere",
+    "cep",
+    "multicam",
+    "podcast",
+    "interview",
+    "auto-cut"
+  ],
+  "scripts": {
+    "validate:manifest": "powershell -NoProfile -Command \"[xml](Get-Content 'CSXS/manifest.xml') | Out-Null; Write-Host 'manifest.xml is valid XML'\"",
+    "install:dev": "install_dev.bat",
+    "package:gumroad": "powershell -NoProfile -ExecutionPolicy Bypass -File package_gumroad.ps1"
+  },
+  "license": "UNLICENSED"
+}
