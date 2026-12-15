@@ -333,34 +333,103 @@ function podcut_razorTrackAtCuts(seq, qeTrack, cutList, durationSec, fps) {
     return razorsApplied;
 }
 
-function podcut_setMultiCamAngleOnItem(domClip, qeItem, cameraIndex) {
+function podcut_deselectAllClips(seq) {
+    var t, c, track;
+    try {
+        for (t = 0; t < seq.videoTracks.numTracks; t++) {
+            track = seq.videoTracks[t];
+            for (c = 0; c < track.clips.numItems; c++) {
+                try {
+                    track.clips[c].setSelected(false, true);
+                } catch (e) {}
+            }
+        }
+    } catch (e2) {}
+}
+
+function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex) {
+    // Move CTI to midpoint of this clip and select ONLY this clip so player/QE commands target it
+    try {
+        var midSec = (domClip.start.seconds + domClip.end.seconds) / 2.0;
+        var midTicks = String(Math.round(midSec * PODCUT_TICKS_PER_SECOND));
+        if (typeof seq.setPlayerPosition === 'function') {
+            seq.setPlayerPosition(midTicks);
+        }
+    } catch (posErr) {}
+
+    try {
+        podcut_deselectAllClips(seq);
+        if (typeof domClip.setSelected === 'function') {
+            domClip.setSelected(true, true);
+        }
+    } catch (selErr) {}
+
+    // 1. QE Sequence Player Multi-Cam camera switch (1-based angle)
+    try {
+        if (qeSeq && qeSeq.player && typeof qeSeq.player.setMultiCamCamera === 'function') {
+            qeSeq.player.setMultiCamCamera(cameraIndex);
+            return 'qeSeq.player.setMultiCamCamera';
+        }
+    } catch (e0) {}
+
+    try {
+        if (qeSeq && qeSeq.player && typeof qeSeq.player.setCamera === 'function') {
+            qeSeq.player.setCamera(cameraIndex);
+            return 'qeSeq.player.setCamera';
+        }
+    } catch (e0b) {}
+
+    // 2. QE Sequence direct multi-cam camera switch
+    try {
+        if (qeSeq && typeof qeSeq.setMultiCamCamera === 'function') {
+            qeSeq.setMultiCamCamera(cameraIndex);
+            return 'qeSeq.setMultiCamCamera';
+        }
+    } catch (e0c) {}
+
+    try {
+        if (qeSeq && typeof qeSeq.changeMultiCamCamera === 'function') {
+            qeSeq.changeMultiCamCamera(cameraIndex);
+            return 'qeSeq.changeMultiCamCamera';
+        }
+    } catch (e0d) {}
+
+    // 3. QE Track Item camera switch methods
     try {
         if (qeItem && typeof qeItem.setCamera === 'function') {
             qeItem.setCamera(cameraIndex);
-            return 'qe.setCamera';
+            return 'qeItem.setCamera';
         }
     } catch (e1) {}
 
     try {
         if (qeItem && typeof qeItem.selectCamera === 'function') {
             qeItem.selectCamera(cameraIndex);
-            return 'qe.selectCamera';
+            return 'qeItem.selectCamera';
         }
     } catch (e2) {}
 
     try {
+        if (qeItem && typeof qeItem.changeMultiCamCamera === 'function') {
+            qeItem.changeMultiCamCamera(cameraIndex);
+            return 'qeItem.changeMultiCamCamera';
+        }
+    } catch (e4) {}
+
+    // 4. DOM Clip camera switch methods (newer Premiere builds)
+    try {
         if (domClip && typeof domClip.setCamera === 'function') {
             domClip.setCamera(cameraIndex);
-            return 'dom.setCamera';
+            return 'domClip.setCamera';
         }
     } catch (e3) {}
 
     try {
-        if (qeItem && typeof qeItem.changeMultiCamCamera === 'function') {
-            qeItem.changeMultiCamCamera(cameraIndex);
-            return 'qe.changeMultiCamCamera';
+        if (domClip && typeof domClip.setMultiCamCamera === 'function') {
+            domClip.setMultiCamCamera(cameraIndex);
+            return 'domClip.setMultiCamCamera';
         }
-    } catch (e4) {}
+    } catch (e5) {}
 
     return null;
 }
@@ -470,6 +539,7 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
 
             var directSwitchCount = 0;
             var fallbackCount = 0;
+            var switchMethod = '';
             var cIdx, clip, midSec, activeCut, targetCam, methodUsed;
 
             for (cIdx = 0; cIdx < numDomClips; cIdx++) {
@@ -479,9 +549,10 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                 targetCam = activeCut ? (parseInt(activeCut.cameraIndex, 10) || 1) : 1;
                 var matchedQe = (cIdx < qeClips.length) ? qeClips[cIdx] : null;
 
-                methodUsed = podcut_setMultiCamAngleOnItem(clip, matchedQe, targetCam);
+                methodUsed = podcut_setMultiCamAngleOnItem(seq, qeSeq, clip, matchedQe, targetCam);
                 if (methodUsed) {
                     directSwitchCount++;
+                    switchMethod = methodUsed;
                 } else {
                     fallbackCount++;
                     try {
@@ -493,15 +564,23 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                 segmentsUpdated++;
             }
 
+            // Restore CTI and clear selection cleanly
+            try {
+                podcut_deselectAllClips(seq);
+                if (typeof seq.setPlayerPosition === 'function') {
+                    seq.setPlayerPosition('0');
+                }
+            } catch (rstErr) {}
+
             if (fallbackCount > 0 && directSwitchCount === 0) {
                 var mIdx;
                 for (mIdx = 0; mIdx < cutList.length; mIdx++) {
                     podcut_addAngleMarker(seq, cutList[mIdx].timeSec, cutList[mIdx].cameraIndex, cutList[mIdx].role);
                 }
                 warnings.push(
-                    'All ' + razorsApplied + ' cuts were applied on V' + (vIdx + 1) + ' with camera markers. ' +
+                    'All ' + razorsApplied + ' cuts were applied on V' + (vIdx + 1) + ' with angle markers. ' +
                     'If angles did not switch automatically in this Premiere build, verify V' + (vIdx + 1) +
-                    ' is Multi-Camera Enabled or switch to Stacked Video Tracks mode.'
+                    ' is Multi-Camera Enabled or switch to Stacked Tracks mode.'
                 );
             }
 
@@ -513,6 +592,7 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                 razorsApplied: razorsApplied,
                 segmentsUpdated: segmentsUpdated,
                 directSwitchCount: directSwitchCount,
+                switchMethod: switchMethod,
                 warnings: warnings
             });
         } else {
