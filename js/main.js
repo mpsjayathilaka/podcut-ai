@@ -700,7 +700,7 @@
     var cachedSeqId = '';
     var lastPlan = null;
     var isBusy = false;
-    var localVersionMeta = { version: '1.0.1', manifestUrl: DEFAULT_MANIFEST_URL };
+    var localVersionMeta = { version: '1.0.2', manifestUrl: DEFAULT_MANIFEST_URL };
     var pendingRemoteUpdate = null;
 
     var DEFAULT_SETTINGS = {
@@ -883,13 +883,24 @@
 
     function getVideoOptions() {
         var mode = getWorkflowMode();
-        var count = MAX_CAMERAS;
-        if (mode === 'stacked_tracks' && activeSeqInfo && activeSeqInfo.videoTracks && activeSeqInfo.videoTracks.length > 0) {
-            count = Math.max(MAX_CAMERAS, activeSeqInfo.videoTracks.length);
-        }
         var opts = [];
-        for (var i = 0; i < count; i++) {
-            opts.push({ value: i, label: 'V' + (i + 1) });
+
+        if (mode === 'nested_multicam') {
+            // Ordered highest-to-lowest (Angle N down to Angle 1) to match nested V[N]..V1 stack
+            var angleCount = Math.min(MAX_CAMERAS, Math.max(4, settings.speakers.length + 1));
+            for (var a = angleCount - 1; a >= 0; a--) {
+                opts.push({ value: a, label: 'Angle ' + (a + 1) + ' (V' + (a + 1) + ')' });
+            }
+            return opts;
+        }
+
+        // Stacked Tracks: ordered highest-to-lowest (V[N] down to V1) matching Premiere timeline stack
+        var trackCount = MAX_CAMERAS;
+        if (activeSeqInfo && activeSeqInfo.videoTracks && activeSeqInfo.videoTracks.length > 0) {
+            trackCount = Math.max(activeSeqInfo.videoTracks.length, Math.min(MAX_CAMERAS, settings.speakers.length + 1));
+        }
+        for (var v = trackCount - 1; v >= 0; v--) {
+            opts.push({ value: v, label: 'V' + (v + 1) });
         }
         return opts;
     }
@@ -905,7 +916,8 @@
             ? activeSeqInfo.videoTracks.length
             : 4;
         sel.innerHTML = '';
-        for (var i = 0; i < count; i++) {
+        // Ordered highest-to-lowest (V[N] down to V1) matching Premiere timeline stack
+        for (var i = count - 1; i >= 0; i--) {
             var opt = document.createElement('option');
             opt.value = String(i);
             var tag = (activeSeqInfo && activeSeqInfo.videoTracks[i] && activeSeqInfo.videoTracks[i].hasMulticam) ? ' ★' : '';
@@ -1007,7 +1019,7 @@
             videoCol.className = 'select-col';
             var vLbl = document.createElement('span');
             vLbl.className = 'mini-label';
-            vLbl.textContent = 'Video';
+            vLbl.textContent = (getWorkflowMode() === 'nested_multicam') ? 'Angle' : 'Video';
             videoCol.appendChild(vLbl);
             videoCol.appendChild(createSelectEl(videoOpts, spk.videoIndex, function (val) {
                 spk.videoIndex = val;
@@ -1071,7 +1083,7 @@
         wVideoCol.className = 'select-col';
         var wvLbl = document.createElement('span');
         wvLbl.className = 'mini-label';
-        wvLbl.textContent = 'Video';
+        wvLbl.textContent = (getWorkflowMode() === 'nested_multicam') ? 'Angle' : 'Video';
         wVideoCol.appendChild(wvLbl);
         wVideoCol.appendChild(createSelectEl(videoOpts, wide.videoIndex, function (val) {
             wide.videoIndex = val;
@@ -1406,9 +1418,10 @@
             }
 
             setProgress(100, 'Done! Applied ' + result.razorsApplied + ' cuts.');
+            var switchInfo = result.switchMethod ? (' via ' + result.switchMethod) : '';
             logStatus(
                 'Success! Razors: ' + result.razorsApplied +
-                ' | Segments: ' + result.segmentsUpdated + '. Press Ctrl+Z to undo.',
+                ' | Segments: ' + result.segmentsUpdated + switchInfo + '. Press Ctrl+Z to undo.',
                 'success'
             );
         } catch (err) {
