@@ -777,3 +777,49 @@ input[type="range"]::-webkit-slider-thumb {
 ::-webkit-scrollbar-track { background: var(--bg-root); }
 ::-webkit-scrollbar-thumb { background: #3A3A3A; border-radius: 3px; }
 ::-webkit-scrollbar-thumb:hover { background: #525252; }
+
+/* Responsive adjustments for narrow docked panels (300px - 350px) */
+@media (max-width: 350px) {
+    .app-shell {
+        padding: 6px 7px 8px;
+        gap: 6px;
+    }
+    .brand-titles h1 {
+        font-size: 13px;
+    }
+    .seq-pill {
+        max-width: 120px;
+        padding: 3px 6px;
+    }
+    .seq-meta {
+        display: none;
+    }
+    .mode-row {
+        flex-wrap: wrap;
+    }
+    .nested-inline-wrap {
+        width: 100%;
+        justify-content: space-between;
+    }
+    .two-col-grid {
+        gap: 6px;
+    }
+    .cam-card {
+        padding: 5px 5px;
+    }
+    .cam-selects-row {
+        gap: 4px;
+    }
+    .select-input {
+        padding: 3px 3px;
+        font-size: 10px;
+    }
+    .slider-header label {
+        font-size: 10px;
+    }
+    .val-badge {
+        min-width: 34px;
+        font-size: 9.5px;
+        padding: 0 3px;
+    }
+}
