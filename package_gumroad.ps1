@@ -90,7 +90,7 @@ $readme = @"
 PodCut AI v$ver (Free Edition) — Smart Multi-Cam Interview Cutter for Adobe Premiere
 ====================================================================================
 
-Free Download: https://mpsjayathilaka.gumroad.com/l/podcut-ai
+Free Download: https://sandaruwan2.gumroad.com/l/podcut-ai
 GitHub & OTA:  https://github.com/mpsjayathilaka/podcut-ai
 
 INSTALLATION (WINDOWS)
