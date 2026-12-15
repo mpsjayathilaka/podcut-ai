@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1",
+  "version": "1.2.0",
   "releaseDate": "2026-12-15",
-  "notes": "Fixed Clips before/after undefined after OTA reload, added hot-reload of hostscript.jsx, Select Camera command IDs (41561+), and guaranteed Wide Shot audio defaults to None.",
+  "notes": "100% Free Offline Neural/Spectral Speech AI engine (300-3400Hz formant & ZCR VAD rejecting AC hum, rustling, and mic bumps), Q&A turn handoff intelligence, and emotion-weighted highlight markers.",
   "downloadUrl": "https://sandaruwan2.gumroad.com/l/podcut-ai",
   "manifestUrl": "https://raw.githubusercontent.com/mpsjayathilaka/podcut-ai/main/version.json",
   "files": [
