@@ -1,7 +1,7 @@
 {
-  "version": "1.0.2",
+  "version": "1.0.3",
   "releaseDate": "2026-12-15",
-  "notes": "Bottom-up V8-V1 timeline ordering, Nested Angle vs Stacked Track UI, improved Multi-Cam angle switching, and 300px docked responsiveness.",
+  "notes": "Auto-Gain normalization for quiet MP4/MOV camera audio, robust FFmpeg path discovery, 1-speaker mode, and hardened Nested Multi-Cam angle switching.",
   "downloadUrl": "https://sandaruwan2.gumroad.com/l/podcut-ai",
   "manifestUrl": "https://raw.githubusercontent.com/mpsjayathilaka/podcut-ai/main/version.json",
   "files": [
