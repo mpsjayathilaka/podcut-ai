@@ -1,5 +1,5 @@
 /**
- * PodCut AI v1.1.0 — Multi-Speaker (1-8 Cameras) Audio Analyzer with Auto-Gain,
+ * PodCut AI v1.1.1 — Multi-Speaker (1-8 Cameras) Audio Analyzer with Auto-Gain,
  * Mic Bleed Rejection (+7dB), Breath-Pause Cut Snapping, Reaction Cutaways,
  * Highlight Sequence Markers & Bulletproof Premiere 25/26+ Razor Engine.
  */
@@ -1026,7 +1026,7 @@
     var cachedSeqId = '';
     var lastPlan = null;
     var isBusy = false;
-    var localVersionMeta = { version: '1.1.0', manifestUrl: DEFAULT_MANIFEST_URL };
+    var localVersionMeta = { version: '1.1.1', manifestUrl: DEFAULT_MANIFEST_URL };
     var pendingRemoteUpdate = null;
 
     var DEFAULT_SETTINGS = {
@@ -1064,6 +1064,10 @@
             }
             if (!merged.wideCamera || typeof merged.wideCamera !== 'object') {
                 merged.wideCamera = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.wideCamera));
+            }
+            // Always default Wide Shot audio to None (-1) so room audio never causes 0 cuts
+            if (merged.wideCamera.audioIndex === undefined || merged.wideCamera.audioIndex === null || isNaN(merged.wideCamera.audioIndex)) {
+                merged.wideCamera.audioIndex = -1;
             }
             return merged;
         } catch (e) {
@@ -1146,6 +1150,24 @@
         ['btnAnalyzeCut', 'btnPreviewOnly', 'btnRefresh', 'btnAddCamera'].forEach(function (id) {
             var el = $(id);
             if (el) el.disabled = busy;
+        });
+    }
+
+    function reloadHostScript() {
+        return new Promise(function (resolve) {
+            if (!csInterface) {
+                resolve(false);
+                return;
+            }
+            var extRoot = getExtensionRootDir();
+            if (!extRoot) {
+                resolve(false);
+                return;
+            }
+            var jsxPath = extRoot.replace(/\\/g, '/') + '/jsx/hostscript.jsx';
+            csInterface.evalScript('try { $.evalFile(' + JSON.stringify(jsxPath) + '); "OK"; } catch(e) { "ERR:" + e; }', function () {
+                resolve(true);
+            });
         });
     }
 
@@ -1765,11 +1787,15 @@
                 result.warnings.forEach(function (w) { logStatus(w, 'warn'); });
             }
 
-            setProgress(100, 'Done! Clips: ' + result.clipsBefore + ' -> ' + result.clipsAfter);
+            var beforeC = (result.clipsBefore !== undefined) ? result.clipsBefore : (result.before !== undefined ? result.before : 0);
+            var afterC = (result.clipsAfter !== undefined) ? result.clipsAfter : (result.after !== undefined ? result.after : 0);
+            var splitM = result.splitMethod || result.method || 'QE Ticks';
+
+            setProgress(100, 'Done! Clips: ' + beforeC + ' -> ' + afterC);
             logStatus(
-                '[Cut Engine] Clips before: ' + result.clipsBefore + ' -> after: ' + result.clipsAfter +
-                ' (method: ' + (result.splitMethod || 'QE') + ')',
-                (result.clipsAfter > result.clipsBefore) ? 'success' : 'warn'
+                '[Cut Engine] Clips before: ' + beforeC + ' -> after: ' + afterC +
+                ' (method: ' + splitM + ')',
+                (afterC > beforeC) ? 'success' : 'warn'
             );
 
             if (mode === 'nested_multicam') {
@@ -2009,7 +2035,9 @@
 
         renderCameraCards();
         logStatus('PodCut AI v' + localVersionMeta.version + ' ready.', 'info');
-        refreshSequence();
+        reloadHostScript().then(function () {
+            refreshSequence();
+        });
 
         setTimeout(function () { checkForOtaUpdate(false); }, 1500);
     }
