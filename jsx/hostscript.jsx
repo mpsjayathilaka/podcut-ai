@@ -326,7 +326,12 @@ function podcut_containsInt(arr, val) {
 
 function splitTrackAtCutPoints(seq, qeSeq, targetTrackIndices, cutPointsSec, durationSec, fps) {
     var firstIdx = targetTrackIndices[0];
-    var clipsBefore = seq.videoTracks[firstIdx].clips.numItems;
+    var beforeCount = 0;
+    try {
+        beforeCount = Number(seq.videoTracks[firstIdx].clips.numItems) || 0;
+    } catch (bcErr) {
+        beforeCount = 0;
+    }
 
     // Collect valid interior cut timestamps
     var validCuts = [];
@@ -340,9 +345,12 @@ function splitTrackAtCutPoints(seq, qeSeq, targetTrackIndices, cutPointsSec, dur
 
     if (validCuts.length === 0) {
         return {
-            clipsBefore: clipsBefore,
-            clipsAfter: clipsBefore,
+            before: beforeCount,
+            after: beforeCount,
+            clipsBefore: beforeCount,
+            clipsAfter: beforeCount,
             razorsApplied: 0,
+            method: 'None (0 cuts)',
             splitMethod: 'None (0 cuts)'
         };
     }
@@ -363,12 +371,15 @@ function splitTrackAtCutPoints(seq, qeSeq, targetTrackIndices, cutPointsSec, dur
         }
     }
 
-    var clipsAfterA = seq.videoTracks[firstIdx].clips.numItems;
-    if (clipsAfterA > clipsBefore) {
+    var afterCountA = Number(seq.videoTracks[firstIdx].clips.numItems) || 0;
+    if (afterCountA > beforeCount) {
         return {
-            clipsBefore: clipsBefore,
-            clipsAfter: clipsAfterA,
+            before: beforeCount,
+            after: afterCountA,
+            clipsBefore: beforeCount,
+            clipsAfter: afterCountA,
             razorsApplied: razorsA,
+            method: 'QE Ticks',
             splitMethod: 'QE Ticks'
         };
     }
@@ -476,11 +487,14 @@ function splitTrackAtCutPoints(seq, qeSeq, targetTrackIndices, cutPointsSec, dur
         }
     } catch (rposErr) {}
 
-    var clipsAfterB = seq.videoTracks[firstIdx].clips.numItems;
+    var afterCountB = Number(seq.videoTracks[firstIdx].clips.numItems) || 0;
     return {
-        clipsBefore: clipsBefore,
-        clipsAfter: clipsAfterB,
+        before: beforeCount,
+        after: afterCountB,
+        clipsBefore: beforeCount,
+        clipsAfter: afterCountB,
         razorsApplied: razorsB,
+        method: methodUsed,
         splitMethod: methodUsed
     };
 }
@@ -635,12 +649,21 @@ function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex)
         }
     } catch (e5) {}
 
-    // 4. Fallback: Premiere command execution if exposed on this build
+    // 4. Fallback: Premiere Multi-Cam Select Camera command IDs (findMenuCommandId or 41561 + angle - 1)
     try {
         if (app && typeof app.executeCommand === 'function' && cameraIndex >= 1 && cameraIndex <= 9) {
-            var cmdName = 'cmd.multicam.select.camera.' + cameraIndex;
-            app.executeCommand(cmdName);
-            return 'app.executeCommand(' + cmdName + ')';
+            var camCmdId = 0;
+            if (typeof app.findMenuCommandId === 'function') {
+                camCmdId = app.findMenuCommandId('Select Camera ' + cameraIndex) || 0;
+                if (!camCmdId) {
+                    camCmdId = app.findMenuCommandId('Cut to Camera ' + cameraIndex) || 0;
+                }
+            }
+            if (!camCmdId) {
+                camCmdId = 41561 + (cameraIndex - 1);
+            }
+            app.executeCommand(camCmdId);
+            return 'app.executeCommand(' + camCmdId + ')';
         }
     } catch (e6) {}
 
