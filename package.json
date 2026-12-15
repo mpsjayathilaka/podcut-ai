@@ -1,6 +1,6 @@
 {
   "name": "podcut-ai-extension",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "PodCut AI — Broadcast-grade multi-cam interview auto-cutting CEP extension for Adobe Premiere.",
   "main": "js/main.js",
   "private": true,
