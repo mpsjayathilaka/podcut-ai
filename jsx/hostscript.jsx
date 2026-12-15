@@ -344,11 +344,27 @@ function podcut_deselectAllClips(seq) {
                 } catch (e) {}
             }
         }
+        for (t = 0; t < seq.audioTracks.numTracks; t++) {
+            track = seq.audioTracks[t];
+            for (c = 0; c < track.clips.numItems; c++) {
+                try {
+                    track.clips[c].setSelected(false, true);
+                } catch (eA) {}
+            }
+        }
     } catch (e2) {}
 }
 
 function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex) {
-    // Move CTI to midpoint of this clip and select ONLY this clip so player/QE commands target it
+    // 1. Deselect all clips and select ONLY this target cut segment
+    try {
+        podcut_deselectAllClips(seq);
+        if (typeof domClip.setSelected === 'function') {
+            domClip.setSelected(true, true);
+        }
+    } catch (selErr) {}
+
+    // 2. Move CTI to exact midpoint of this segment
     try {
         var midSec = (domClip.start.seconds + domClip.end.seconds) / 2.0;
         var midTicks = String(Math.round(midSec * PODCUT_TICKS_PER_SECOND));
@@ -357,14 +373,7 @@ function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex)
         }
     } catch (posErr) {}
 
-    try {
-        podcut_deselectAllClips(seq);
-        if (typeof domClip.setSelected === 'function') {
-            domClip.setSelected(true, true);
-        }
-    } catch (selErr) {}
-
-    // 1. QE Sequence Player Multi-Cam camera switch (1-based angle)
+    // 3. Switch Multi-Cam angle (1-based) in priority order
     try {
         if (qeSeq && qeSeq.player && typeof qeSeq.player.setMultiCamCamera === 'function') {
             qeSeq.player.setMultiCamCamera(cameraIndex);
@@ -373,19 +382,18 @@ function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex)
     } catch (e0) {}
 
     try {
-        if (qeSeq && qeSeq.player && typeof qeSeq.player.setCamera === 'function') {
-            qeSeq.player.setCamera(cameraIndex);
-            return 'qeSeq.player.setCamera';
-        }
-    } catch (e0b) {}
-
-    // 2. QE Sequence direct multi-cam camera switch
-    try {
         if (qeSeq && typeof qeSeq.setMultiCamCamera === 'function') {
             qeSeq.setMultiCamCamera(cameraIndex);
             return 'qeSeq.setMultiCamCamera';
         }
     } catch (e0c) {}
+
+    try {
+        if (qeSeq && qeSeq.player && typeof qeSeq.player.setCamera === 'function') {
+            qeSeq.player.setCamera(cameraIndex);
+            return 'qeSeq.player.setCamera';
+        }
+    } catch (e0b) {}
 
     try {
         if (qeSeq && typeof qeSeq.changeMultiCamCamera === 'function') {
@@ -394,7 +402,6 @@ function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex)
         }
     } catch (e0d) {}
 
-    // 3. QE Track Item camera switch methods
     try {
         if (qeItem && typeof qeItem.setCamera === 'function') {
             qeItem.setCamera(cameraIndex);
@@ -416,7 +423,6 @@ function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex)
         }
     } catch (e4) {}
 
-    // 4. DOM Clip camera switch methods (newer Premiere builds)
     try {
         if (domClip && typeof domClip.setCamera === 'function') {
             domClip.setCamera(cameraIndex);
@@ -430,6 +436,15 @@ function podcut_setMultiCamAngleOnItem(seq, qeSeq, domClip, qeItem, cameraIndex)
             return 'domClip.setMultiCamCamera';
         }
     } catch (e5) {}
+
+    // 4. Fallback: Premiere command execution if exposed on this build
+    try {
+        if (app && typeof app.executeCommand === 'function' && cameraIndex >= 1 && cameraIndex <= 9) {
+            var cmdName = 'cmd.multicam.select.camera.' + cameraIndex;
+            app.executeCommand(cmdName);
+            return 'app.executeCommand(' + cmdName + ')';
+        }
+    } catch (e6) {}
 
     return null;
 }
@@ -519,6 +534,26 @@ function applyMultiCamCuts(cutListJSON, optionsOrMode) {
                     error: 'Track V' + (vIdx + 1) + ' has no video clips. Place your Multi-Cam clip on V' + (vIdx + 1) + '.'
                 });
             }
+
+            // Check whether track item is a nested sequence / multi-cam clip
+            try {
+                var firstItem = seq.videoTracks[vIdx].clips[0].projectItem;
+                var isNestedOrMc = false;
+                if (firstItem) {
+                    if (typeof firstItem.isMulticamClip === 'function' && firstItem.isMulticamClip()) {
+                        isNestedOrMc = true;
+                    }
+                    if (typeof firstItem.isSequence === 'function' && firstItem.isSequence()) {
+                        isNestedOrMc = true;
+                    }
+                }
+                if (!isNestedOrMc) {
+                    warnings.push(
+                        'Clip on V' + (vIdx + 1) + ' does not appear to be a Nested Multi-Cam sequence. ' +
+                        'Right-click the nested clip > Multi-Camera > Enable, or use Stacked Tracks mode.'
+                    );
+                }
+            } catch (chkErr) {}
 
             var qeTargetTrack = qeSeq.getVideoTrackAt(vIdx);
             razorsApplied = podcut_razorTrackAtCuts(seq, qeTargetTrack, cutList, durationSec, fps);
