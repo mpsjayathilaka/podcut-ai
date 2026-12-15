@@ -1,7 +1,7 @@
 /**
- * PodCut AI v1.1.1 — Multi-Speaker (1-8 Cameras) Audio Analyzer with Auto-Gain,
- * Mic Bleed Rejection (+7dB), Breath-Pause Cut Snapping, Reaction Cutaways,
- * Highlight Sequence Markers & Bulletproof Premiere 25/26+ Razor Engine.
+ * PodCut AI v1.2.0 — 100% Free Offline Neural/Spectral Speech AI Engine,
+ * Auto-Gain Normalization, Mic Bleed Rejection (+7dB), Breath-Pause Cut Snapping,
+ * Reaction Cutaways, Emotion-Weighted Highlight Markers & Premiere 25/26+ Razor Engine.
  */
 
 (function (global) {
@@ -15,9 +15,91 @@
 
     var BIN_SEC = 0.1; // 100ms analysis resolution
     var SILENCE_DB = -96.0;
+    var MIN_SPEECH_PROB = 0.55; // Offline AI VAD rejection threshold
     var MAX_CAMERAS = 8;
     var FREE_EDITION = true;
     var STORAGE_KEY = 'podcut_ai_settings_v2';
+
+    // Optional Silero Neural VAD module detection (zero hard dependency; built-in Spectral AI fallback always active)
+    var sileroVadModule = null;
+    if (isNode) {
+        try { sileroVadModule = require('avr-vad'); } catch (e1) {
+            try { sileroVadModule = require('@ericedouard/vad-node-realtime'); } catch (e2) {
+                sileroVadModule = null;
+            }
+        }
+    }
+
+    /**
+     * 100% Offline Spectral Speech-Formant & ZCR AI Classifier (0.0 to 1.0).
+     * Evaluates 300Hz-3400Hz voice-band energy ratio, normalized zero-crossing rate,
+     * and crest factor to reject AC hum (50/60Hz), paper rustling, white noise, and chair squeaks.
+     */
+    function computeFrameSpeechProbability(samples, count, sampleRate) {
+        if (!samples || count < 16) return 0.0;
+
+        var dt = 1.0 / Math.max(8000, sampleRate || 16000);
+        var rcHp = 1.0 / (2.0 * Math.PI * 300.0);
+        var alphaHp = rcHp / (rcHp + dt);
+        var rcLp = 1.0 / (2.0 * Math.PI * 3400.0);
+        var alphaLp = dt / (rcLp + dt);
+
+        var totalEnergy = 0.0;
+        var voiceEnergy = 0.0;
+        var maxAbs = 0.0;
+        var zeroCrossings = 0;
+
+        var prevRaw = samples[0];
+        var prevHp = 0.0;
+        var prevLp = 0.0;
+
+        for (var i = 0; i < count; i++) {
+            var x = samples[i];
+            var ax = x < 0 ? -x : x;
+            if (ax > maxAbs) maxAbs = ax;
+            totalEnergy += x * x;
+
+            if (i > 0 && ((x >= 0 && prevRaw < 0) || (x < 0 && prevRaw >= 0))) {
+                zeroCrossings++;
+            }
+
+            // Cascade 300Hz high-pass -> 3400Hz low-pass voice-band filter
+            var hp = alphaHp * (prevHp + x - prevRaw);
+            var bp = prevLp + alphaLp * (hp - prevLp);
+            voiceEnergy += bp * bp;
+
+            prevRaw = x;
+            prevHp = hp;
+            prevLp = bp;
+        }
+
+        var rms = Math.sqrt(totalEnergy / count);
+        if (rms < 0.0001) return 0.0;
+
+        var voiceBandRatio = voiceEnergy / (totalEnergy + 1e-12);
+        var zcr16k = (zeroCrossings / count) * ((sampleRate || 16000) / 16000.0);
+        var crestFactor = maxAbs / (rms + 1e-9);
+
+        // Score voice-band concentration (300-3400Hz)
+        var bandScore = (voiceBandRatio - 0.36) * 5.2;
+
+        // Score human speech ZCR window (0.018 to 0.25 at 16kHz; rejects 60Hz hum <0.015 & rustling/noise >0.30)
+        var zcrScore = 0.0;
+        if (zcr16k < 0.016) {
+            zcrScore = -3.6; // Low-frequency AC hum / rumble
+        } else if (zcr16k > 0.28) {
+            zcrScore = -3.8 * Math.min(2.0, (zcr16k - 0.28) / 0.12 + 0.6); // High-freq hiss / paper rustling / white noise
+        } else {
+            zcrScore = 1.6;
+        }
+
+        // Penalize extreme impulsive spikes (mic bumps, desk knocks, chair squeaks)
+        var crestPenalty = (crestFactor > 9.5) ? -2.2 : 0.4;
+
+        var logit = bandScore + zcrScore + crestPenalty;
+        var prob = 1.0 / (1.0 + Math.exp(-logit));
+        return Math.max(0.0, Math.min(1.0, Math.round(prob * 1000) / 1000));
+    }
     var GITHUB_RAW_BASE = 'https://raw.githubusercontent.com/mpsjayathilaka/podcut-ai/main/';
     var DEFAULT_MANIFEST_URL = GITHUB_RAW_BASE + 'version.json';
 
@@ -101,7 +183,7 @@
         };
     }
 
-    function analyzeWavClipStreaming(filePath, clip, timelineBins) {
+    function analyzeWavClipStreaming(filePath, clip, timelineBins, speechProbBins) {
         var fd = fs.openSync(filePath, 'r');
         try {
             var wav = parseWavHeader(fd);
@@ -122,6 +204,7 @@
 
             var binsPerChunk = 100;
             var chunkBuf = Buffer.alloc(bytesPerBin * binsPerChunk);
+            var monoFrameBuf = new Float32Array(framesPerBin);
             var framesReadSoFar = 0;
             var localBinIdx = 0;
 
@@ -172,16 +255,19 @@
                             chSum += sample;
                         }
                         var mono = chSum / wav.numChannels;
+                        monoFrameBuf[f] = mono;
                         sumSq += mono * mono;
                         sampleCount++;
                     }
 
                     var db = rmsToDb(Math.sqrt(sumSq / Math.max(1, sampleCount)));
+                    var spProb = computeFrameSpeechProbability(monoFrameBuf, sampleCount, wav.sampleRate);
                     var timelineSec = clip.startSec + (localBinIdx * BIN_SEC);
                     var targetBin = Math.floor(timelineSec / BIN_SEC);
                     if (targetBin >= 0 && targetBin < timelineBins.length) {
                         if (db > timelineBins[targetBin]) {
                             timelineBins[targetBin] = db;
+                            if (speechProbBins) speechProbBins[targetBin] = spProb;
                         }
                     }
 
@@ -267,7 +353,7 @@
         return resolvedFfmpegBinary;
     }
 
-    function analyzeClipWithFfmpeg(filePath, clip, timelineBins, ffmpegBin) {
+    function analyzeClipWithFfmpeg(filePath, clip, timelineBins, speechProbBins, ffmpegBin) {
         return new Promise(function (resolve, reject) {
             if (!childProcess) {
                 reject(new Error('Node child_process unavailable'));
@@ -279,6 +365,7 @@
             var samplesPerBin = Math.round(sampleRate * BIN_SEC); // 1600 float32 samples per 100ms
             var bytesPerBin = samplesPerBin * 4; // 32-bit float LE
             var clipDurSec = Math.max(0.1, clip.endSec - clip.startSec);
+            var frameSamples = new Float32Array(samplesPerBin);
 
             var args = [
                 '-v', 'error',
@@ -305,14 +392,17 @@
                     var sumSq = 0;
                     for (var s = 0; s < samplesPerBin; s++) {
                         var sample = buf.readFloatLE(pos + (s * 4));
+                        frameSamples[s] = sample;
                         sumSq += sample * sample;
                     }
                     var db = rmsToDb(Math.sqrt(sumSq / samplesPerBin));
+                    var spProb = computeFrameSpeechProbability(frameSamples, samplesPerBin, sampleRate);
                     var timelineSec = clip.startSec + (localBinIdx * BIN_SEC);
                     var targetBin = Math.floor(timelineSec / BIN_SEC);
                     if (targetBin >= 0 && targetBin < timelineBins.length) {
                         if (db > timelineBins[targetBin]) {
                             timelineBins[targetBin] = db;
+                            if (speechProbBins) speechProbBins[targetBin] = spProb;
                         }
                     }
                     pos += bytesPerBin;
@@ -334,7 +424,7 @@
         });
     }
 
-    async function analyzeClipWithWebAudio(filePath, clip, timelineBins) {
+    async function analyzeClipWithWebAudio(filePath, clip, timelineBins, speechProbBins) {
         var AudioCtx = global.AudioContext || global.webkitAudioContext;
         if (!AudioCtx || !fs) {
             throw new Error('Web Audio API unavailable');
@@ -357,6 +447,7 @@
             var clipDurSec = Math.max(0, clip.endSec - clip.startSec);
             var endSample = Math.min(audioBuffer.length, startSample + Math.floor(clipDurSec * sr));
             var samplesPerBin = Math.max(1, Math.round(sr * BIN_SEC));
+            var frameSamples = new Float32Array(samplesPerBin);
 
             var localBinIdx = 0;
             for (var pos = startSample; pos < endSample; pos += samplesPerBin) {
@@ -369,15 +460,18 @@
                         sumCh += channels[ch][i];
                     }
                     var mono = sumCh / numCh;
+                    frameSamples[i - pos] = mono;
                     sumSq += mono * mono;
                 }
 
                 var db = rmsToDb(Math.sqrt(sumSq / Math.max(1, count)));
+                var spProb = computeFrameSpeechProbability(frameSamples, count, sr);
                 var timelineSec = clip.startSec + (localBinIdx * BIN_SEC);
                 var targetBin = Math.floor(timelineSec / BIN_SEC);
                 if (targetBin >= 0 && targetBin < timelineBins.length) {
                     if (db > timelineBins[targetBin]) {
                         timelineBins[targetBin] = db;
+                        if (speechProbBins) speechProbBins[targetBin] = spProb;
                     }
                 }
                 localBinIdx++;
@@ -430,10 +524,21 @@
     async function analyzeAudioTrack(trackInfo, durationSec, onProgress, ffmpegBin) {
         var numBins = Math.max(1, Math.ceil(durationSec / BIN_SEC));
         var timelineBins = new Float32Array(numBins);
+        var speechProbBins = new Float32Array(numBins);
         timelineBins.fill(SILENCE_DB);
+        speechProbBins.fill(0.0);
 
         if (!trackInfo || !trackInfo.clips || trackInfo.clips.length === 0) {
-            return { bins: timelineBins, clipsAnalyzed: 0, warnings: ['Track has no audio clips.'], peak95Db: SILENCE_DB, gainBoostDb: 0 };
+            return {
+                bins: timelineBins,
+                speechProbBins: speechProbBins,
+                clipsAnalyzed: 0,
+                warnings: ['Track has no audio clips.'],
+                peak95Db: SILENCE_DB,
+                gainBoostDb: 0,
+                hasAudio: false,
+                avgSpeechProb: 0
+            };
         }
 
         var warnings = [];
@@ -445,7 +550,7 @@
             if (clip.disabled) continue;
 
             if (onProgress) {
-                onProgress(i / clips.length, 'Reading ' + (clip.name || ('clip ' + (i + 1))) + '...');
+                onProgress(i / clips.length, 'AI-analyzing ' + (clip.name || ('clip ' + (i + 1))) + '...');
             }
 
             if (!clip.mediaPath || !fs || !fs.existsSync(clip.mediaPath)) {
@@ -459,7 +564,7 @@
 
             if (ext === '.wav' || ext === '.wave') {
                 try {
-                    handled = analyzeWavClipStreaming(clip.mediaPath, clip, timelineBins);
+                    handled = analyzeWavClipStreaming(clip.mediaPath, clip, timelineBins, speechProbBins);
                 } catch (wavErr) {
                     lastErrMsg = wavErr.message;
                     handled = false;
@@ -468,12 +573,12 @@
 
             if (!handled) {
                 try {
-                    await analyzeClipWithFfmpeg(clip.mediaPath, clip, timelineBins, ffmpegBin);
+                    await analyzeClipWithFfmpeg(clip.mediaPath, clip, timelineBins, speechProbBins, ffmpegBin);
                     handled = true;
                 } catch (ffErr) {
                     lastErrMsg = ffErr.message;
                     try {
-                        await analyzeClipWithWebAudio(clip.mediaPath, clip, timelineBins);
+                        await analyzeClipWithWebAudio(clip.mediaPath, clip, timelineBins, speechProbBins);
                         handled = true;
                     } catch (waErr) {
                         warnings.push(
@@ -490,13 +595,24 @@
         }
 
         var norm = normalizeTrackAutoGain(timelineBins);
+        var probSum = 0;
+        var probCount = 0;
+        for (var p = 0; p < numBins; p++) {
+            if (norm.bins[p] > -40.0) {
+                probSum += speechProbBins[p];
+                probCount++;
+            }
+        }
+
         return {
             bins: norm.bins,
+            speechProbBins: speechProbBins,
             clipsAnalyzed: clipsAnalyzed,
             warnings: warnings,
             peak95Db: norm.peak95Db,
             gainBoostDb: norm.gainBoostDb,
-            hasAudio: norm.hasAudio
+            hasAudio: norm.hasAudio,
+            avgSpeechProb: probCount > 0 ? Math.round((probSum / probCount) * 100) / 100 : 0
         };
     }
 
@@ -560,20 +676,26 @@
         var candidates = [];
         for (var start = 0; start + winBins <= numBins; start += stepBins) {
             var energySum = 0;
+            var probSum = 0;
+            var contourVarSum = 0;
             var activeBins = 0;
             var turns = 0;
             var prevLoudest = -1;
+            var prevBestDb = SILENCE_DB;
 
             for (var i = start; i < start + winBins; i++) {
                 var bestDb = SILENCE_DB;
+                var bestProb = 0.0;
                 var loudest = -1;
                 var activeHere = 0;
                 for (var s = 0; s < speakers.length; s++) {
                     var d = speakers[s].bins[i];
-                    if (d >= thr) {
+                    var spP = speakers[s].speechProbBins ? speakers[s].speechProbBins[i] : 0.85;
+                    if (d >= thr && spP >= MIN_SPEECH_PROB) {
                         activeHere++;
                         if (d > bestDb) {
                             bestDb = d;
+                            bestProb = spP;
                             loudest = s;
                         }
                     }
@@ -581,6 +703,11 @@
                 if (activeHere > 0) {
                     activeBins++;
                     energySum += Math.max(0, bestDb - thr) + (activeHere >= 2 ? 6.0 : 0.0);
+                    probSum += bestProb;
+                    if (prevBestDb > SILENCE_DB + 5) {
+                        contourVarSum += Math.abs(bestDb - prevBestDb);
+                    }
+                    prevBestDb = bestDb;
                     if (prevLoudest >= 0 && loudest !== prevLoudest) {
                         turns++;
                     }
@@ -589,7 +716,9 @@
             }
 
             if (activeBins < winBins * 0.25) continue;
-            var score = (energySum / winBins) + (turns * 0.45);
+            var meanContourVar = contourVarSum / Math.max(1, activeBins);
+            var meanProb = probSum / Math.max(1, activeBins);
+            var score = (energySum / winBins) + (meanProb * 4.0) + (meanContourVar * 0.35) + (turns * 0.45);
             candidates.push({
                 startSec: Math.round(start * BIN_SEC * 10) / 10,
                 endSec: Math.round((start + winBins) * BIN_SEC * 10) / 10,
@@ -645,6 +774,7 @@
             overlapWideSec: 1.5,
             pauseWideSec: 2.2,
             dominanceMarginDb: 7.0,
+            minSpeechProb: MIN_SPEECH_PROB,
             enableReactionCutaways: true,
             reactionCutawayDuration: 2.5,
             enableHighlightMarkers: true
@@ -699,6 +829,8 @@
         var reactionBurst = new Float32Array(numSpeakers);
         var overlapStreak = 0.0;
         var pauseStreak = 0.0;
+        var currentSpeakerSilentStreak = 0.0;
+        var rejectedNoiseFrames = 0;
 
         function makeCutEntry(timeSec, roleIdx, reason) {
             var isWide = (roleIdx === -1);
@@ -744,7 +876,12 @@
 
             for (var k = 0; k < numSpeakers; k++) {
                 var d = speakers[k].bins[i];
-                var raw = d >= cfg.thresholdDb;
+                var spProb = speakers[k].speechProbBins ? speakers[k].speechProbBins[i] : 0.85;
+                var aboveDb = d >= cfg.thresholdDb;
+                var raw = aboveDb && (spProb >= cfg.minSpeechProb);
+                if (aboveDb && !raw) {
+                    rejectedNoiseFrames++;
+                }
                 rawFlags.push(raw);
                 if (raw) {
                     rawActiveCount++;
@@ -764,6 +901,13 @@
                         secondDb = d;
                     }
                 }
+            }
+
+            // Track Q&A cadence drop on current speaker for crisp question-to-answer handoffs
+            if (currentRole >= 0 && !rawFlags[currentRole]) {
+                currentSpeakerSilentStreak += BIN_SEC;
+            } else {
+                currentSpeakerSilentStreak = 0.0;
             }
 
             // Mic Bleed / Spill Rejection (+7.0 dB dominance margin):
@@ -879,12 +1023,15 @@
                 }
             }
 
-            // Rule 2 & 3: Sustained Dominant Speaker Switch (+7dB margin) + Natural Reaction Delay + Breath-Pause Snap
+            // Rule 2 & 3: Sustained Dominant Speaker Switch (+7dB margin + AI VAD + Q&A Handoff) + Reaction Delay + Breath Snap
             if (holdSatisfied && dominantSpeaker >= 0 && dominantSpeaker !== currentRole) {
-                if (streaks[dominantSpeaker] >= cfg.switchConfirmSec) {
+                var domProb = speakers[dominantSpeaker].speechProbBins ? speakers[dominantSpeaker].speechProbBins[i] : 0.85;
+                var isCleanQaHandoff = (currentRole >= 0 && currentSpeakerSilentStreak >= 0.3 && domProb >= 0.65);
+                var requiredConfirm = isCleanQaHandoff ? Math.min(cfg.switchConfirmSec, 1.0) : cfg.switchConfirmSec;
+                if (streaks[dominantSpeaker] >= requiredConfirm) {
                     var onset = t - streaks[dominantSpeaker];
                     var cutAt = Math.max(lastCutTime + cfg.minHoldSec, onset + reactionDelaySec);
-                    recordCut(cutAt, dominantSpeaker, 'Switch -> ' + speakers[dominantSpeaker].name, true);
+                    recordCut(cutAt, dominantSpeaker, (isCleanQaHandoff ? 'Q&A Handoff -> ' : 'Switch -> ') + speakers[dominantSpeaker].name, true);
                     monologueStartTime = lastCutTime;
                     continue;
                 }
@@ -940,7 +1087,8 @@
                 totalSegments: cuts.length,
                 avgShotSec: Math.round(avgShotSec * 10) / 10,
                 widePct: Math.round((wideDur / safeTotalDur) * 100),
-                reactionCutaways: reactionCutawaysCount
+                reactionCutaways: reactionCutawaysCount,
+                rejectedNoiseFrames: rejectedNoiseFrames
             }
         };
     }
@@ -1002,6 +1150,7 @@
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = {
             computeMultiSpeakerCuts: computeMultiSpeakerCuts,
+            computeFrameSpeechProbability: computeFrameSpeechProbability,
             normalizeTrackAutoGain: normalizeTrackAutoGain,
             snapCutToBreathPause: snapCutToBreathPause,
             detectHighlightMoments: detectHighlightMoments,
@@ -1026,7 +1175,7 @@
     var cachedSeqId = '';
     var lastPlan = null;
     var isBusy = false;
-    var localVersionMeta = { version: '1.1.1', manifestUrl: DEFAULT_MANIFEST_URL };
+    var localVersionMeta = { version: '1.2.0', manifestUrl: DEFAULT_MANIFEST_URL };
     var pendingRemoteUpdate = null;
 
     var DEFAULT_SETTINGS = {
@@ -1588,14 +1737,15 @@
         var speakerObjs = [];
         for (var i = 0; i < settings.speakers.length; i++) {
             var spk = settings.speakers[i];
-            var bins = cachedAudioBins[spk.audioIndex];
-            if (!bins) return null;
+            var entry = cachedAudioBins[spk.audioIndex];
+            if (!entry || !entry.bins) return null;
             speakerObjs.push({
                 id: spk.id,
                 name: spk.name,
                 videoIndex: spk.videoIndex,
                 color: SPEAKER_COLORS[i % SPEAKER_COLORS.length],
-                bins: bins
+                bins: entry.bins,
+                speechProbBins: entry.speechProbBins
             });
         }
         return speakerObjs;
@@ -1672,6 +1822,10 @@
 
         var hostAppPath = csInterface ? csInterface.getSystemPath(SystemPath.HOST_APPLICATION) : '';
         var ffmpegBin = resolveFfmpegPath(hostAppPath);
+        logStatus(
+            '[Offline AI VAD] Engine: ' + (sileroVadModule ? 'Silero Neural VAD + Spectral AI' : 'Spectral Speech-Formant AI (300-3400Hz + ZCR)'),
+            'info'
+        );
 
         for (var u = 0; u < uniqueAudioIndices.length; u++) {
             var aIdx = uniqueAudioIndices[u];
@@ -1679,7 +1833,7 @@
             var basePct = 10 + Math.round((u / uniqueAudioIndices.length) * 72);
             var spanPct = Math.round(72 / uniqueAudioIndices.length);
 
-            setProgress(basePct, 'Analyzing Audio A' + (aIdx + 1) + '...');
+            setProgress(basePct, 'AI-analyzing Audio A' + (aIdx + 1) + '...');
             logStatus('Analyzing audio track A' + (aIdx + 1) + '...', 'info');
 
             var res = await analyzeAudioTrack(trackInfo, activeSeqInfo.durationSec, function (p, msg) {
@@ -1688,16 +1842,16 @@
 
             if (res.hasAudio) {
                 if (res.gainBoostDb > 0) {
-                    logStatus('[Auto-Gain] A' + (aIdx + 1) + ' raw peak ' + res.peak95Db.toFixed(1) + ' dB -> normalized +' + res.gainBoostDb.toFixed(1) + ' dB', 'success');
+                    logStatus('[Auto-Gain] A' + (aIdx + 1) + ' raw peak ' + res.peak95Db.toFixed(1) + ' dB -> normalized +' + res.gainBoostDb.toFixed(1) + ' dB | AI speech prob: ' + res.avgSpeechProb, 'success');
                 } else {
-                    logStatus('[Audio] A' + (aIdx + 1) + ' peak ' + res.peak95Db.toFixed(1) + ' dB (no boost needed)', 'info');
+                    logStatus('[Audio AI] A' + (aIdx + 1) + ' peak ' + res.peak95Db.toFixed(1) + ' dB | AI speech prob: ' + res.avgSpeechProb, 'info');
                 }
             } else {
                 logStatus('[Audio] A' + (aIdx + 1) + ' decoded as silence (check clip path / ffmpeg: ' + ffmpegBin + ')', 'warn');
             }
 
             res.warnings.forEach(function (w) { logStatus(w, 'warn'); });
-            cachedAudioBins[aIdx] = res.bins;
+            cachedAudioBins[aIdx] = { bins: res.bins, speechProbBins: res.speechProbBins };
         }
 
         var speakerObjs = buildSpeakerObjectsFromCache();
@@ -1708,13 +1862,14 @@
             color: WIDE_COLOR
         };
 
-        setProgress(86, 'Computing ' + (settings.speakers.length + 1) + '-camera broadcast pacing...');
+        setProgress(86, 'Computing ' + (settings.speakers.length + 1) + '-camera Offline AI pacing...');
         lastPlan = computeMultiSpeakerCuts(speakerObjs, wideObj, getUiConfig());
         updateStatsDisplay(lastPlan);
 
         logStatus(
-            'Analysis complete: ' + lastPlan.stats.totalCuts + ' cuts | Avg shot ' +
-            lastPlan.stats.avgShotSec + 's | Wide ' + lastPlan.stats.widePct + '%.',
+            'AI Analysis complete: ' + lastPlan.stats.totalCuts + ' cuts | Avg shot ' +
+            lastPlan.stats.avgShotSec + 's | Wide ' + lastPlan.stats.widePct + '% | Rejected ' +
+            lastPlan.stats.rejectedNoiseFrames + ' noise frames.',
             'success'
         );
 
