@@ -1,7 +1,7 @@
 {
-  "version": "1.2.0",
+  "version": "1.2.1",
   "releaseDate": "2026-12-15",
-  "notes": "100% Free Offline Neural/Spectral Speech AI engine (300-3400Hz formant & ZCR VAD rejecting AC hum, rustling, and mic bumps), Q&A turn handoff intelligence, and emotion-weighted highlight markers.",
+  "notes": "Fixed 0-cuts issue on studio bleed & MP4 audio: normalized per-frame VAD with auto-bypass safety guard, realistic +2.5 dB noise-floor-adjusted dominance margin, and detailed [Audio Diag] console metrics.",
   "downloadUrl": "https://sandaruwan2.gumroad.com/l/podcut-ai",
   "manifestUrl": "https://raw.githubusercontent.com/mpsjayathilaka/podcut-ai/main/version.json",
   "files": [
