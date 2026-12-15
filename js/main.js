@@ -1,6 +1,7 @@
 /**
- * PodCut AI v1.0.3 — Multi-Speaker (1-8 Cameras) Audio Analyzer with Auto-Gain,
- * Robust FFmpeg Discovery, Broadcast Pacing Engine & GitHub OTA Updater.
+ * PodCut AI v1.1.0 — Multi-Speaker (1-8 Cameras) Audio Analyzer with Auto-Gain,
+ * Mic Bleed Rejection (+7dB), Breath-Pause Cut Snapping, Reaction Cutaways,
+ * Highlight Sequence Markers & Bulletproof Premiere 25/26+ Razor Engine.
  */
 
 (function (global) {
@@ -503,16 +504,133 @@
      * 2. Multi-Speaker Broadcast Interview Pacing Engine (2 to 8+ Cameras)
      * ======================================================================== */
 
+    var PACING_PRESETS = {
+        broadcast: { minHoldSec: '7.0', maxMonologueSec: '16', wideBreatherSec: '3.8', reactionDelayFrames: '14' },
+        relaxed:   { minHoldSec: '10.0', maxMonologueSec: '22', wideBreatherSec: '4.5', reactionDelayFrames: '18' },
+        debate:    { minHoldSec: '4.0', maxMonologueSec: '10', wideBreatherSec: '2.8', reactionDelayFrames: '10' }
+    };
+
     function snapToFrame(timeSec, fps) {
         var safeFps = (fps && fps > 0) ? fps : 29.97;
         return Math.round(timeSec * safeFps) / safeFps;
     }
 
     /**
-     * Multi-speaker broadcast pacing engine.
-     * @param {Array<{id:string, name:string, videoIndex:number, color:string, bins:Float32Array}>} speakers
-     * @param {{id:string, name:string, videoIndex:number, color:string}} wideCamera
-     * @param {Object} userConfig
+     * Breath-Pause / Sentence-End Cut Snapping:
+     * Scans a +/-300ms window (+/-3 bins of 100ms) around cutTimeSec in combinedDb
+     * to find the local minimum energy dip so cuts never chop mid-word.
+     */
+    function snapCutToBreathPause(cutTimeSec, combinedDb, minAllowedSec, maxAllowedSec) {
+        if (!combinedDb || combinedDb.length === 0) return cutTimeSec;
+        var centerBin = Math.round(cutTimeSec / BIN_SEC);
+        var startBin = Math.max(0, centerBin - 3);
+        var endBin = Math.min(combinedDb.length - 1, centerBin + 3);
+
+        var bestBin = centerBin;
+        var minDb = Infinity;
+
+        for (var b = startBin; b <= endBin; b++) {
+            var candidateSec = b * BIN_SEC;
+            if (candidateSec < minAllowedSec || candidateSec > maxAllowedSec) continue;
+            if (combinedDb[b] < minDb) {
+                minDb = combinedDb[b];
+                bestBin = b;
+            }
+        }
+
+        return Math.max(minAllowedSec, Math.min(maxAllowedSec, bestBin * BIN_SEC));
+    }
+
+    /**
+     * Viral / Highlight Moment Detection:
+     * Finds top 3 to 5 highest-energy 30-60s conversational peaks across the sequence.
+     */
+    function detectHighlightMoments(speakers, durationSec, thresholdDb) {
+        if (!speakers || speakers.length === 0 || durationSec < 30) {
+            return [];
+        }
+        var numBins = speakers[0].bins.length;
+        var winSec = (durationSec >= 180) ? 45 : 30;
+        var winBins = Math.max(10, Math.round(winSec / BIN_SEC));
+        var stepBins = Math.max(10, Math.round(10 / BIN_SEC));
+        var minGapSec = (durationSec >= 240) ? 60 : Math.max(30, winSec);
+        var targetCount = (durationSec >= 600) ? 5 : (durationSec >= 180 ? 4 : 3);
+        var thr = (thresholdDb !== undefined) ? thresholdDb : -32.0;
+
+        var candidates = [];
+        for (var start = 0; start + winBins <= numBins; start += stepBins) {
+            var energySum = 0;
+            var activeBins = 0;
+            var turns = 0;
+            var prevLoudest = -1;
+
+            for (var i = start; i < start + winBins; i++) {
+                var bestDb = SILENCE_DB;
+                var loudest = -1;
+                var activeHere = 0;
+                for (var s = 0; s < speakers.length; s++) {
+                    var d = speakers[s].bins[i];
+                    if (d >= thr) {
+                        activeHere++;
+                        if (d > bestDb) {
+                            bestDb = d;
+                            loudest = s;
+                        }
+                    }
+                }
+                if (activeHere > 0) {
+                    activeBins++;
+                    energySum += Math.max(0, bestDb - thr) + (activeHere >= 2 ? 6.0 : 0.0);
+                    if (prevLoudest >= 0 && loudest !== prevLoudest) {
+                        turns++;
+                    }
+                    prevLoudest = loudest;
+                }
+            }
+
+            if (activeBins < winBins * 0.25) continue;
+            var score = (energySum / winBins) + (turns * 0.45);
+            candidates.push({
+                startSec: Math.round(start * BIN_SEC * 10) / 10,
+                endSec: Math.round((start + winBins) * BIN_SEC * 10) / 10,
+                score: Math.round(score * 100) / 100
+            });
+        }
+
+        candidates.sort(function (a, b) { return b.score - a.score; });
+
+        var picked = [];
+        for (var c = 0; c < candidates.length && picked.length < targetCount; c++) {
+            var cand = candidates[c];
+            var tooClose = false;
+            for (var p = 0; p < picked.length; p++) {
+                if (Math.abs(picked[p].startSec - cand.startSec) < minGapSec) {
+                    tooClose = true;
+                    break;
+                }
+            }
+            if (!tooClose) {
+                picked.push(cand);
+            }
+        }
+
+        picked.sort(function (a, b) { return a.startSec - b.startSec; });
+
+        return picked.map(function (item, idx) {
+            return {
+                startSec: item.startSec,
+                endSec: item.endSec,
+                name: 'PodCut Highlight #' + (idx + 1),
+                comments: 'High-energy conversational peak (score ' + item.score + ') — ideal for Shorts/Reels.',
+                colorIndex: (idx % 2 === 0) ? 0 : 3
+            };
+        });
+    }
+
+    /**
+     * Multi-speaker broadcast pacing engine (v1.1.0).
+     * Includes +7.0 dB mic bleed rejection, +/-300ms breath-pause snapping,
+     * 2.5s reaction shot cutaways, and highlight moment detection.
      */
     function computeMultiSpeakerCuts(speakers, wideCamera, userConfig) {
         var cfg = Object.assign({
@@ -526,7 +644,10 @@
             openingWideSec: 4.0,
             overlapWideSec: 1.5,
             pauseWideSec: 2.2,
-            dominanceMarginDb: 3.5
+            dominanceMarginDb: 7.0,
+            enableReactionCutaways: true,
+            reactionCutawayDuration: 2.5,
+            enableHighlightMarkers: true
         }, userConfig || {});
 
         var numSpeakers = speakers.length;
@@ -541,8 +662,19 @@
             return {
                 cuts: [],
                 segments: [],
-                stats: { durationSec: 0, totalCuts: 0, totalSegments: 0, avgShotSec: 0, widePct: 0 }
+                highlights: [],
+                stats: { durationSec: 0, totalCuts: 0, totalSegments: 0, avgShotSec: 0, widePct: 0, reactionCutaways: 0 }
             };
+        }
+
+        // Precompute combined max-dB energy envelope for +/-300ms breath-pause cut snapping
+        var combinedDb = new Float32Array(numBins);
+        for (var b = 0; b < numBins; b++) {
+            var mDb = SILENCE_DB;
+            for (var sp = 0; sp < numSpeakers; sp++) {
+                if (speakers[sp].bins[b] > mDb) mDb = speakers[sp].bins[b];
+            }
+            combinedDb[b] = mDb;
         }
 
         var durationSec = numBins * BIN_SEC;
@@ -555,10 +687,16 @@
         var inWideBreather = false;
         var wideBreatherStart = 0.0;
         var wideBreatherReturnSpeaker = 0;
+        var inReactionCutaway = false;
+        var reactionCutawayStart = 0.0;
+        var reactionReturnSpeaker = 0;
+        var lastReactionCutawayTime = -999.0;
+        var reactionCutawaysCount = 0;
         var monologueStartTime = 0.0;
 
         var hang = new Int8Array(numSpeakers);
         var streaks = new Float32Array(numSpeakers);
+        var reactionBurst = new Float32Array(numSpeakers);
         var overlapStreak = 0.0;
         var pauseStreak = 0.0;
 
@@ -569,8 +707,8 @@
                 timeSec: timeSec,
                 roleIdx: roleIdx,
                 isWide: isWide,
-                videoIndex: target.videoIndex, // 0-based (0=V1, 1=V2, ..., 7=V8)
-                cameraIndex: target.videoIndex + 1, // 1-based for Nested Multi-Cam Angle
+                videoIndex: target.videoIndex,
+                cameraIndex: target.videoIndex + 1,
                 name: target.name,
                 color: target.color,
                 reason: reason
@@ -579,12 +717,15 @@
 
         var cuts = [makeCutEntry(0.0, -1, 'Opening Wide Shot')];
 
-        function recordCut(cutTimeSec, newRole, reason) {
+        function recordCut(cutTimeSec, newRole, reason, useBreathSnap) {
             if (newRole === currentRole) return;
-            var snapped = snapToFrame(
-                Math.max(lastCutTime + BIN_SEC, Math.min(durationSec - BIN_SEC, cutTimeSec)),
-                cfg.fps
-            );
+            var minAllowed = lastCutTime + BIN_SEC;
+            var maxAllowed = durationSec - BIN_SEC;
+            var targetTime = Math.max(minAllowed, Math.min(maxAllowed, cutTimeSec));
+            if (useBreathSnap !== false) {
+                targetTime = snapCutToBreathPause(targetTime, combinedDb, minAllowed, maxAllowed);
+            }
+            var snapped = snapToFrame(targetTime, cfg.fps);
             if (snapped <= lastCutTime + 0.05) return;
 
             cuts.push(makeCutEntry(snapped, newRole, reason));
@@ -599,13 +740,15 @@
             var bestSpeaker = -1;
             var bestDb = SILENCE_DB;
             var secondDb = SILENCE_DB;
+            var rawFlags = [];
 
             for (var k = 0; k < numSpeakers; k++) {
                 var d = speakers[k].bins[i];
                 var raw = d >= cfg.thresholdDb;
+                rawFlags.push(raw);
                 if (raw) {
                     rawActiveCount++;
-                    hang[k] = 2; // 200ms syllable hangover
+                    hang[k] = 2;
                 } else if (hang[k] > 0) {
                     hang[k]--;
                 }
@@ -623,7 +766,10 @@
                 }
             }
 
-            if (rawActiveCount >= 2) {
+            // Mic Bleed / Spill Rejection (+7.0 dB dominance margin):
+            // Two or more speakers above threshold within 7.0 dB -> crosstalk / spill -> Wide Shot
+            var withinBleedMargin = (rawActiveCount >= 2) && ((bestDb - secondDb) < cfg.dominanceMarginDb);
+            if (withinBleedMargin || rawActiveCount >= 2) {
                 overlapStreak += BIN_SEC;
             } else {
                 overlapStreak = 0.0;
@@ -635,7 +781,6 @@
                 pauseStreak = 0.0;
             }
 
-            // Determine dominant speaker (loudest active speaker by margin or sole active speaker)
             var dominantSpeaker = -1;
             if (bestSpeaker >= 0 && (activeCount === 1 || (bestDb - secondDb) >= cfg.dominanceMarginDb)) {
                 dominantSpeaker = bestSpeaker;
@@ -649,12 +794,46 @@
                 }
             }
 
+            // Track brief vocal reactions (0.35s - 1.1s) from non-current speakers for Reaction Shot Cutaways
+            var triggeredReactionSpeaker = -1;
+            if (cfg.enableReactionCutaways && numSpeakers >= 2 && !inOpeningWide && !inWideBreather && !inReactionCutaway && currentRole >= 0) {
+                var floorHeldSec = t - lastCutTime;
+                for (var r = 0; r < numSpeakers; r++) {
+                    if (r === currentRole) {
+                        reactionBurst[r] = 0.0;
+                        continue;
+                    }
+                    if (rawFlags[r]) {
+                        reactionBurst[r] += BIN_SEC;
+                    } else {
+                        if (reactionBurst[r] >= 0.35 && reactionBurst[r] <= 1.15 &&
+                            floorHeldSec >= 8.0 && (t - lastReactionCutawayTime) >= 10.0) {
+                            triggeredReactionSpeaker = r;
+                        }
+                        reactionBurst[r] = 0.0;
+                    }
+                }
+            }
+
             // Rule 6: Opening Wide Shot (first 4.0s)
             if (inOpeningWide) {
                 if (t >= cfg.openingWideSec && bestSpeaker >= 0) {
-                    recordCut(t, bestSpeaker, 'First Speaker (' + speakers[bestSpeaker].name + ')');
+                    recordCut(t, bestSpeaker, 'First Speaker (' + speakers[bestSpeaker].name + ')', true);
                     inOpeningWide = false;
                     monologueStartTime = lastCutTime;
+                }
+                continue;
+            }
+
+            // Reaction Shot Cutaway Return (after 2.5s video-only cutaway)
+            if (inReactionCutaway) {
+                if ((t - reactionCutawayStart) >= cfg.reactionCutawayDuration) {
+                    var returnFromReaction = reactionReturnSpeaker;
+                    if (dominantSpeaker >= 0 && dominantSpeaker !== returnFromReaction && streaks[dominantSpeaker] >= cfg.switchConfirmSec) {
+                        returnFromReaction = dominantSpeaker;
+                    }
+                    recordCut(t, returnFromReaction, 'Return From Reaction Cutaway', true);
+                    inReactionCutaway = false;
                 }
                 continue;
             }
@@ -666,10 +845,21 @@
                     if (dominantSpeaker >= 0 && dominantSpeaker !== returnSpeaker && streaks[dominantSpeaker] >= cfg.switchConfirmSec) {
                         returnSpeaker = dominantSpeaker;
                     }
-                    recordCut(t, returnSpeaker, 'Return From Wide Breather');
+                    recordCut(t, returnSpeaker, 'Return From Wide Breather', true);
                     inWideBreather = false;
                     monologueStartTime = lastCutTime;
                 }
+                continue;
+            }
+
+            // Trigger 2.5s Reaction Shot Cutaway (non-destructive video cutaway to reacting listener)
+            if (triggeredReactionSpeaker >= 0) {
+                reactionReturnSpeaker = currentRole;
+                reactionCutawayStart = t;
+                lastReactionCutawayTime = t;
+                inReactionCutaway = true;
+                reactionCutawaysCount++;
+                recordCut(t, triggeredReactionSpeaker, 'Reaction Cutaway -> ' + speakers[triggeredReactionSpeaker].name, false);
                 continue;
             }
 
@@ -677,24 +867,24 @@
             var holdSatisfied = timeSinceLastCut >= cfg.minHoldSec;
             var effectivePauseWideSec = (numSpeakers === 1) ? 1.8 : cfg.pauseWideSec;
 
-            // Rule 5: Crosstalk / Laughter (2+ speakers > 1.5s) or All-Silent Pause (> 2.2s, or >= 1.8s in 1-speaker mode) -> Wide Shot
+            // Rule 5: Crosstalk / Spill / Laughter (> 1.5s) or All-Silent Pause (> 2.2s, or >= 1.8s in 1-speaker mode) -> Wide Shot
             if (currentRole !== -1 && holdSatisfied) {
                 if (overlapStreak > cfg.overlapWideSec) {
-                    recordCut(t, -1, 'Laughter / Crosstalk Wide');
+                    recordCut(t, -1, 'Laughter / Spill Wide', true);
                     continue;
                 }
                 if (pauseStreak >= effectivePauseWideSec) {
-                    recordCut(t, -1, numSpeakers === 1 ? 'Speaker Silence -> Wide' : 'Dramatic Pause Wide');
+                    recordCut(t, -1, numSpeakers === 1 ? 'Speaker Silence -> Wide' : 'Dramatic Pause Wide', true);
                     continue;
                 }
             }
 
-            // Rule 2 & 3: Sustained Dominant Speaker Switch + Natural Reaction Delay
+            // Rule 2 & 3: Sustained Dominant Speaker Switch (+7dB margin) + Natural Reaction Delay + Breath-Pause Snap
             if (holdSatisfied && dominantSpeaker >= 0 && dominantSpeaker !== currentRole) {
                 if (streaks[dominantSpeaker] >= cfg.switchConfirmSec) {
                     var onset = t - streaks[dominantSpeaker];
                     var cutAt = Math.max(lastCutTime + cfg.minHoldSec, onset + reactionDelaySec);
-                    recordCut(cutAt, dominantSpeaker, 'Switch -> ' + speakers[dominantSpeaker].name);
+                    recordCut(cutAt, dominantSpeaker, 'Switch -> ' + speakers[dominantSpeaker].name, true);
                     monologueStartTime = lastCutTime;
                     continue;
                 }
@@ -706,7 +896,7 @@
                     wideBreatherReturnSpeaker = currentRole;
                     wideBreatherStart = t;
                     inWideBreather = true;
-                    recordCut(t, -1, 'Wide Shot Breather');
+                    recordCut(t, -1, 'Wide Shot Breather', true);
                     continue;
                 }
             }
@@ -732,6 +922,10 @@
             });
         }
 
+        var highlights = cfg.enableHighlightMarkers
+            ? detectHighlightMoments(speakers, durationSec, cfg.thresholdDb)
+            : [];
+
         var safeTotalDur = Math.max(0.1, durationSec);
         var totalCuts = Math.max(0, cuts.length - 1);
         var avgShotSec = safeTotalDur / Math.max(1, cuts.length);
@@ -739,12 +933,14 @@
         return {
             cuts: cuts,
             segments: segments,
+            highlights: highlights,
             stats: {
                 durationSec: durationSec,
                 totalCuts: totalCuts,
                 totalSegments: cuts.length,
                 avgShotSec: Math.round(avgShotSec * 10) / 10,
-                widePct: Math.round((wideDur / safeTotalDur) * 100)
+                widePct: Math.round((wideDur / safeTotalDur) * 100),
+                reactionCutaways: reactionCutawaysCount
             }
         };
     }
@@ -807,6 +1003,8 @@
         module.exports = {
             computeMultiSpeakerCuts: computeMultiSpeakerCuts,
             normalizeTrackAutoGain: normalizeTrackAutoGain,
+            snapCutToBreathPause: snapCutToBreathPause,
+            detectHighlightMoments: detectHighlightMoments,
             resolveFfmpegPath: resolveFfmpegPath,
             isNewerVersion: isNewerVersion,
             rmsToDb: rmsToDb,
@@ -828,12 +1026,13 @@
     var cachedSeqId = '';
     var lastPlan = null;
     var isBusy = false;
-    var localVersionMeta = { version: '1.0.3', manifestUrl: DEFAULT_MANIFEST_URL };
+    var localVersionMeta = { version: '1.1.0', manifestUrl: DEFAULT_MANIFEST_URL };
     var pendingRemoteUpdate = null;
 
     var DEFAULT_SETTINGS = {
         workflowMode: 'nested_multicam',
         nestedVideoTrack: '0',
+        activePreset: 'broadcast',
         speakers: [
             { id: 'spk_1', name: 'Presenter', audioIndex: 0, videoIndex: 0 },
             { id: 'spk_2', name: 'Guest', audioIndex: 1, videoIndex: 1 }
@@ -843,7 +1042,9 @@
         minHoldSec: '7.0',
         maxMonologueSec: '16',
         wideBreatherSec: '3.8',
-        reactionDelayFrames: '14'
+        reactionDelayFrames: '14',
+        enableReactionCutaways: true,
+        enableHighlightMarkers: true
     };
 
     var settings = loadSettings();
@@ -975,6 +1176,8 @@
 
     function getUiConfig() {
         var fps = (activeSeqInfo && activeSeqInfo.fps) ? activeSeqInfo.fps : 29.97;
+        var chkReact = $('chkReactionCutaways');
+        var chkHi = $('chkHighlightMarkers');
         return {
             fps: fps,
             thresholdDb: parseFloat($('sliderThreshold').value),
@@ -985,7 +1188,10 @@
             switchConfirmSec: 1.3,
             openingWideSec: 4.0,
             overlapWideSec: 1.5,
-            pauseWideSec: 2.2
+            pauseWideSec: 2.2,
+            dominanceMarginDb: 7.0,
+            enableReactionCutaways: chkReact ? chkReact.checked : true,
+            enableHighlightMarkers: chkHi ? chkHi.checked : true
         };
     }
 
@@ -1559,20 +1765,38 @@
                 result.warnings.forEach(function (w) { logStatus(w, 'warn'); });
             }
 
-            setProgress(100, 'Done! Applied ' + result.razorsApplied + ' cuts.');
+            setProgress(100, 'Done! Clips: ' + result.clipsBefore + ' -> ' + result.clipsAfter);
+            logStatus(
+                '[Cut Engine] Clips before: ' + result.clipsBefore + ' -> after: ' + result.clipsAfter +
+                ' (method: ' + (result.splitMethod || 'QE') + ')',
+                (result.clipsAfter > result.clipsBefore) ? 'success' : 'warn'
+            );
+
             if (mode === 'nested_multicam') {
                 var methodLabel = result.switchMethod || 'markers/fallback';
                 logStatus(
                     'Angles switched: ' + (result.directSwitchCount || 0) + '/' + result.segmentsUpdated +
-                    ' (method: ' + methodLabel + ') | Razors: ' + result.razorsApplied + '. Press Ctrl+Z to undo.',
+                    ' (method: ' + methodLabel + '). Press Ctrl+Z to undo.',
                     (result.directSwitchCount > 0) ? 'success' : 'warn'
                 );
             } else {
                 logStatus(
-                    'Success! Razors: ' + result.razorsApplied +
-                    ' | Segments: ' + result.segmentsUpdated + '. Press Ctrl+Z to undo.',
+                    'Stacked Tracks updated: ' + result.segmentsUpdated + ' segments. Press Ctrl+Z to undo.',
                     'success'
                 );
+            }
+
+            // Create Highlight Sequence Markers if enabled
+            if (plan.highlights && plan.highlights.length > 0 && $('chkHighlightMarkers') && $('chkHighlightMarkers').checked) {
+                try {
+                    var mkCall = 'createHighlightMarkers(' + JSON.stringify(JSON.stringify(plan.highlights)) + ')';
+                    var mkRes = await evalHost(mkCall);
+                    if (mkRes && mkRes.ok) {
+                        logStatus('[Highlights] Created ' + mkRes.count + ' sequence markers for top conversational peaks.', 'success');
+                    }
+                } catch (mkErr) {
+                    logStatus('[Highlights] Marker creation skipped: ' + mkErr.message, 'warn');
+                }
             }
         } catch (err) {
             logStatus('Error: ' + err.message, 'error');
@@ -1660,6 +1884,37 @@
 
     /* ---------------- Initialization ---------------- */
 
+    function applyPacingPreset(presetKey) {
+        var preset = PACING_PRESETS[presetKey];
+        if (!preset) return;
+
+        settings.activePreset = presetKey;
+        settings.minHoldSec = preset.minHoldSec;
+        settings.maxMonologueSec = preset.maxMonologueSec;
+        settings.wideBreatherSec = preset.wideBreatherSec;
+        settings.reactionDelayFrames = preset.reactionDelayFrames;
+
+        $('sliderMinHold').value = preset.minHoldSec;
+        $('valMinHold').textContent = parseFloat(preset.minHoldSec).toFixed(1) + 's';
+        $('sliderMaxMonologue').value = preset.maxMonologueSec;
+        $('valMaxMonologue').textContent = parseFloat(preset.maxMonologueSec).toFixed(1) + 's';
+        $('sliderWideBreather').value = preset.wideBreatherSec;
+        $('valWideBreather').textContent = parseFloat(preset.wideBreatherSec).toFixed(1) + 's';
+        $('sliderReactionDelay').value = preset.reactionDelayFrames;
+        $('valReactionDelay').textContent = preset.reactionDelayFrames + 'f';
+
+        updatePresetPillState(presetKey);
+        saveSettings();
+        recalculatePreviewIfCached();
+    }
+
+    function updatePresetPillState(activeKey) {
+        var pills = document.querySelectorAll('.preset-pill');
+        for (var i = 0; i < pills.length; i++) {
+            pills[i].classList.toggle('active', pills[i].getAttribute('data-preset') === activeKey);
+        }
+    }
+
     function bindSlider(sliderId, badgeId, settingKey, formatter) {
         var slider = $(sliderId);
         var badge = $(badgeId);
@@ -1670,6 +1925,8 @@
         var update = function () {
             badge.textContent = formatter(slider.value);
             settings[settingKey] = slider.value;
+            settings.activePreset = 'custom';
+            updatePresetPillState('custom');
             saveSettings();
             recalculatePreviewIfCached();
         };
@@ -1691,6 +1948,37 @@
         bindSlider('sliderMaxMonologue', 'valMaxMonologue', 'maxMonologueSec', function (v) { return parseFloat(v).toFixed(1) + 's'; });
         bindSlider('sliderWideBreather', 'valWideBreather', 'wideBreatherSec', function (v) { return parseFloat(v).toFixed(1) + 's'; });
         bindSlider('sliderReactionDelay', 'valReactionDelay', 'reactionDelayFrames', function (v) { return v + 'f'; });
+
+        // Preset buttons
+        var presetBtns = document.querySelectorAll('.preset-pill');
+        for (var p = 0; p < presetBtns.length; p++) {
+            (function (btn) {
+                btn.addEventListener('click', function () {
+                    applyPacingPreset(btn.getAttribute('data-preset'));
+                });
+            })(presetBtns[p]);
+        }
+        updatePresetPillState(settings.activePreset || 'broadcast');
+
+        // Intelligence toggles
+        var chkReact = $('chkReactionCutaways');
+        var chkHi = $('chkHighlightMarkers');
+        if (chkReact) {
+            chkReact.checked = (settings.enableReactionCutaways !== false);
+            chkReact.addEventListener('change', function () {
+                settings.enableReactionCutaways = chkReact.checked;
+                saveSettings();
+                recalculatePreviewIfCached();
+            });
+        }
+        if (chkHi) {
+            chkHi.checked = (settings.enableHighlightMarkers !== false);
+            chkHi.addEventListener('change', function () {
+                settings.enableHighlightMarkers = chkHi.checked;
+                saveSettings();
+                recalculatePreviewIfCached();
+            });
+        }
 
         $('modeNested').addEventListener('change', function () {
             settings.workflowMode = 'nested_multicam';
