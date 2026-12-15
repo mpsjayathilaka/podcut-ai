@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PodCut AI — Smart Multi-Cam for Premiere</title>
+    <link rel="stylesheet" href="css/style.css" />
+</head>
+<body>
+    <div class="app-shell">
+        <!-- Compact Header -->
+        <header class="app-header">
+            <div class="brand-row">
+                <div class="brand-left">
+                    <div class="logo-badge" aria-hidden="true">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                            <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                            <line x1="12" y1="19" x2="12" y2="22" />
+                        </svg>
+                    </div>
+                    <div class="brand-titles">
+                        <h1>PodCut <span class="accent">AI</span></h1>
+                        <button id="btnCheckUpdate" class="version-pill" title="Check for GitHub OTA updates">v1.0.1</button>
+                    </div>
+                </div>
+                <div class="header-right">
+                    <div class="seq-pill" title="Active Premiere sequence">
+                        <span id="seqStatusBadge" class="status-dot offline"></span>
+                        <span id="seqNameText" class="seq-name">Connecting...</span>
+                        <span id="seqMetaText" class="seq-meta"></span>
+                    </div>
+                    <button id="btnRefresh" class="icon-btn" title="Refresh active sequence tracks from Premiere" aria-label="Refresh sequence">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                            <path d="M3 3v5h5" />
+                            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                            <path d="M16 16h5v5" />
+                        </svg>
+                    </button>
+                </div>
+            </div>
+
+            <!-- OTA Update Banner (hidden unless newer version found on GitHub) -->
+            <div id="updateBanner" class="update-banner hidden">
+                <div class="update-text">
+                    <strong id="updateTitle">Update Available</strong>
+                    <span id="updateNotes">A newer version of PodCut AI is ready.</span>
+                </div>
+                <div class="update-actions">
+                    <button id="btnInstallOta" class="btn-ota">Update Now</button>
+                    <button id="btnDismissUpdate" class="btn-ota-dismiss" title="Dismiss">&times;</button>
+                </div>
+            </div>
+        </header>
+
+        <main class="app-content">
+            <!-- Dynamic Layer & Camera Mapping Card -->
+            <section class="card">
+                <div class="card-header">
+                    <div class="card-title-group">
+                        <span class="card-title">Layer &amp; Camera Mapping</span>
+                        <span class="saved-badge" id="savedBadge">Auto-Saved</span>
+                    </div>
+                    <button id="btnAddCamera" class="btn-add-cam" title="Add another speaker camera (up to 8 total)">+ Add Camera</button>
+                </div>
+
+                <!-- Workflow Mode Row -->
+                <div class="mode-row">
+                    <div class="segmented-control" role="radiogroup" aria-label="Workflow Mode">
+                        <input type="radio" id="modeNested" name="workflowMode" value="nested_multicam" checked />
+                        <label for="modeNested">Nested Multi-Cam</label>
+                        <input type="radio" id="modeStacked" name="workflowMode" value="stacked_tracks" />
+                        <label for="modeStacked">Stacked Tracks</label>
+                    </div>
+                    <div id="nestedTrackWrap" class="nested-inline-wrap">
+                        <label for="selectNestedVideoTrack" class="inline-label">Track</label>
+                        <select id="selectNestedVideoTrack" class="select-input compact-select" title="Target Multi-Cam video track">
+                            <option value="0">V1</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- 2-Column Dynamic Speaker & Wide Shot Grid -->
+                <div id="cameraCardsGrid" class="two-col-grid"></div>
+
+                <!-- Inline Duplicate Mapping Warning -->
+                <div id="mappingWarning" class="inline-warning hidden" role="alert"></div>
+            </section>
+
+            <!-- Broadcast Interview Pacing Controls (2-Column Grid) -->
+            <section class="card">
+                <div class="card-header">
+                    <span class="card-title">Broadcast Interview Pacing</span>
+                </div>
+
+                <div class="two-col-grid pacing-grid">
+                    <div class="slider-group">
+                        <div class="slider-header">
+                            <label for="sliderThreshold">Voice Threshold</label>
+                            <span id="valThreshold" class="val-badge">-32 dB</span>
+                        </div>
+                        <input id="sliderThreshold" type="range" min="-50" max="-10" step="1" value="-32" />
+                    </div>
+
+                    <div class="slider-group">
+                        <div class="slider-header">
+                            <label for="sliderMinHold">Min Shot Hold</label>
+                            <span id="valMinHold" class="val-badge">7.0s</span>
+                        </div>
+                        <input id="sliderMinHold" type="range" min="4" max="15" step="0.5" value="7.0" />
+                    </div>
+
+                    <div class="slider-group">
+                        <div class="slider-header">
+                            <label for="sliderMaxMonologue">Max Monologue</label>
+                            <span id="valMaxMonologue" class="val-badge">16.0s</span>
+                        </div>
+                        <input id="sliderMaxMonologue" type="range" min="10" max="30" step="1" value="16" />
+                    </div>
+
+                    <div class="slider-group">
+                        <div class="slider-header">
+                            <label for="sliderWideBreather">Wide Breather</label>
+                            <span id="valWideBreather" class="val-badge">3.8s</span>
+                        </div>
+                        <input id="sliderWideBreather" type="range" min="2" max="6" step="0.2" value="3.8" />
+                    </div>
+
+                    <div class="slider-group span-full">
+                        <div class="slider-header">
+                            <label for="sliderReactionDelay">Reaction Delay <span class="hint">(natural human cut offset)</span></label>
+                            <span id="valReactionDelay" class="val-badge">14f</span>
+                        </div>
+                        <input id="sliderReactionDelay" type="range" min="0" max="30" step="1" value="14" />
+                    </div>
+                </div>
+            </section>
+
+            <!-- Preview Stats & Actions Card -->
+            <section class="card">
+                <div class="stats-grid">
+                    <div class="stat-box">
+                        <span class="stat-label">Total Cuts</span>
+                        <span id="statCuts" class="stat-value">--</span>
+                    </div>
+                    <div class="stat-box">
+                        <span class="stat-label">Avg Shot</span>
+                        <span id="statAvgShot" class="stat-value">--</span>
+                    </div>
+                    <div class="stat-box">
+                        <span class="stat-label">Wide Shot %</span>
+                        <span id="statWidePct" class="stat-value">--</span>
+                    </div>
+                </div>
+
+                <div id="timelinePreviewBar" class="timeline-preview-bar empty" title="Visual cut map preview"></div>
+                <div id="timelineLegend" class="legend-row"></div>
+
+                <div class="progress-wrap">
+                    <div class="progress-track">
+                        <div id="progressFill" class="progress-fill"></div>
+                    </div>
+                    <div id="progressLabel" class="progress-label">Ready</div>
+                </div>
+
+                <div class="action-buttons-row">
+                    <button id="btnAnalyzeCut" class="btn-primary">
+                        Analyze &amp; Auto-Cut Sequence
+                    </button>
+                    <button id="btnPreviewOnly" class="btn-secondary">
+                        Preview
+                    </button>
+                </div>
+
+                <div class="undo-hint">
+                    Non-destructive — press <kbd>Ctrl+Z</kbd> in Premiere to undo cuts.
+                </div>
+            </section>
+
+            <!-- Compact Activity Log -->
+            <section class="card log-card">
+                <div id="statusLog" class="status-log"></div>
+            </section>
+        </main>
+    </div>
+
+    <script src="js/CSInterface.js"></script>
+    <script src="js/main.js"></script>
+</body>
+</html>
