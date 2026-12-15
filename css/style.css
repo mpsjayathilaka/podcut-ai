@@ -512,6 +512,69 @@ html, body {
     line-height: 1.3;
 }
 
+/* Compact Pacing Presets & Intelligence Toggles */
+.preset-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 5px;
+}
+
+.preset-pill {
+    background: var(--bg-input);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    border-radius: 4px;
+    padding: 4px 4px;
+    font-size: 9.5px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: all 0.15s ease;
+}
+
+.preset-pill:hover {
+    color: var(--text-primary);
+    border-color: var(--border-hover);
+}
+
+.preset-pill.active {
+    background: rgba(59, 130, 246, 0.2);
+    border-color: var(--accent);
+    color: #93C5FD;
+}
+
+.toggle-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-subtle);
+}
+
+.toggle-chip {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    background: var(--bg-subcard);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 4px 6px;
+    font-size: 10px;
+    color: var(--text-primary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.toggle-chip input[type="checkbox"] {
+    accent-color: var(--accent);
+    width: 12px;
+    height: 12px;
+    cursor: pointer;
+}
+
 /* Compact 2-Column Pacing Sliders */
 .pacing-grid {
     row-gap: 7px;
