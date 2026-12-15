@@ -21,7 +21,7 @@
                     </div>
                     <div class="brand-titles">
                         <h1>PodCut <span class="accent">AI</span></h1>
-                        <button id="btnCheckUpdate" class="version-pill" title="Check for GitHub OTA updates">v1.0.3</button>
+                        <button id="btnCheckUpdate" class="version-pill" title="Check for GitHub OTA updates">v1.1.0</button>
                     </div>
                 </div>
                 <div class="header-right">
@@ -94,6 +94,13 @@
                     <span class="card-title">Broadcast Interview Pacing</span>
                 </div>
 
+                <!-- One-Click Pacing Presets -->
+                <div class="preset-row" role="group" aria-label="Pacing Presets">
+                    <button type="button" class="preset-pill active" data-preset="broadcast">Broadcast Interview</button>
+                    <button type="button" class="preset-pill" data-preset="relaxed">Podcast Relaxed</button>
+                    <button type="button" class="preset-pill" data-preset="debate">Fast Debate</button>
+                </div>
+
                 <div class="two-col-grid pacing-grid">
                     <div class="slider-group">
                         <div class="slider-header">
@@ -129,11 +136,23 @@
 
                     <div class="slider-group span-full">
                         <div class="slider-header">
-                            <label for="sliderReactionDelay">Reaction Delay <span class="hint">(natural human cut offset)</span></label>
+                            <label for="sliderReactionDelay">Reaction Delay <span class="hint">(breath-snapped offset)</span></label>
                             <span id="valReactionDelay" class="val-badge">14f</span>
                         </div>
                         <input id="sliderReactionDelay" type="range" min="0" max="30" step="1" value="14" />
                     </div>
+                </div>
+
+                <!-- Non-Destructive Cut Intelligence Toggles -->
+                <div class="toggle-grid">
+                    <label class="toggle-chip" title="Insert 2.5s video-only cutaways when another speaker reacts briefly">
+                        <input type="checkbox" id="chkReactionCutaways" checked />
+                        <span>Reaction Cutaways</span>
+                    </label>
+                    <label class="toggle-chip" title="Create sequence markers on top 3-5 high-energy highlight moments">
+                        <input type="checkbox" id="chkHighlightMarkers" checked />
+                        <span>Highlight Markers</span>
+                    </label>
                 </div>
             </section>
 
