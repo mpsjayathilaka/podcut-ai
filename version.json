@@ -1,8 +1,8 @@
 {
-  "version": "1.0.1",
+  "version": "1.0.2",
   "releaseDate": "2026-12-15",
-  "notes": "Compact 2-column grid UI, V1-V8 labels, and unlimited 4-8 camera support.",
-  "downloadUrl": "https://mpsjayathilaka.gumroad.com/l/podcut-ai",
+  "notes": "Bottom-up V8-V1 timeline ordering, Nested Angle vs Stacked Track UI, improved Multi-Cam angle switching, and 300px docked responsiveness.",
+  "downloadUrl": "https://sandaruwan2.gumroad.com/l/podcut-ai",
   "manifestUrl": "https://raw.githubusercontent.com/mpsjayathilaka/podcut-ai/main/version.json",
   "files": [
     "index.html",
